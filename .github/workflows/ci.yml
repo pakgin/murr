@@ -1,9 +1,14 @@
 name: ci
 
+# Changes reach main through pull requests, which this workflow already tested, so a
+# merge does not run it again. Run it by hand with `gh workflow run ci --ref <branch>`.
 on:
-  push:
-    branches: [main]
   pull_request:
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "LICENSE"
+  workflow_dispatch:
 
 permissions:
   contents: read
