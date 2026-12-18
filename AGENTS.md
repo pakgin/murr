@@ -23,11 +23,11 @@ Before implementing a change, ask whether it keeps the dictation loop fast and r
 
 ## Status
 
-The repository holds the design and a build skeleton: `zig build` produces stub `murr` and `murr-engine` executables, and `murr version` is the only command. Most commands and paths in this file describe the target layout in `ROADMAP.md`. When something doesn't exist yet, create it where `ROADMAP.md` puts it instead of inventing another layout. Don't document a command in `README.md` before it exists. Update this table in the change that moves a milestone.
+The repository holds the design and a build skeleton: `zig build` produces stub `murr` and `murr-engine` executables, `murr-engine` links ggml with its CPU backend, and `murr version` is the only command. Most commands and paths in this file describe the target layout in `ROADMAP.md`. When something doesn't exist yet, create it where `ROADMAP.md` puts it instead of inventing another layout. Don't document a command in `README.md` before it exists. Update this table in the change that moves a milestone.
 
 | Milestone | Scope | Status |
 | --- | --- | --- |
-| v0.1 hear | `build.zig` for transcribe.cpp and ggml, `murr-engine`, `murr once`, `murr transcribe`, `model pull`, engine benchmarks | in progress: build skeleton |
+| v0.1 hear | `build.zig` for transcribe.cpp and ggml, `murr-engine`, `murr once`, `murr transcribe`, `model pull`, engine benchmarks | in progress: ggml CPU build |
 | v0.2 daemon | Loop, session, trigger, supervisor, IPC and CLI, config, paste, history, cues, `status --follow`, `doctor` | not started |
 | v0.3 app | Menu bar item, pill, signed and notarized `.app`, Homebrew cask | not started |
 | v0.4 hotkeys | Carbon and event-tap backends | not started |
@@ -120,7 +120,7 @@ murr uses the microphone, the clipboard, and synthetic key events. On a develope
 - In `ui.m`, use ARC, AppKit, and Core Graphics only (no SwiftUI, no web views). Prefix every exported function with `ui_` and declare it in `ui.h`.
 - Write `murr` in lowercase except in exact identifiers. CLI flags are kebab-case. Config keys and JSON fields are `snake_case`.
 - No emoji in code, output, or docs, except when quoting an OS label exactly. Don't use a double hyphen as a dash in prose.
-- Treat any fixture, log, or screenshot you plan to commit as public: synthetic data, CC0 audio, and paths like `/Users/example/` (R4.8). Don't commit `zig-out/`, `.zig-cache/`, models, or recordings.
+- Treat any fixture, log, or screenshot you plan to commit as public: synthetic data, CC0 audio, and paths like `/Users/example/` (R4.8). Don't commit `zig-out/`, `.zig-cache/`, `zig-pkg/`, models, or recordings.
 
 ## Architecture
 

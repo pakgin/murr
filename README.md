@@ -6,7 +6,7 @@ Nothing transcribes yet. The repository holds the design in [ROADMAP.md](ROADMAP
 
 ## Build
 
-murr needs Zig 0.17.1. With [mise](https://mise.jdx.dev), `mise install` picks it up from `mise.toml`.
+murr needs Zig 0.17.1. With [mise](https://mise.jdx.dev), `mise install` picks it up from `mise.toml`. The first build downloads transcribe.cpp v0.6.0 (about 52 MB) into `zig-pkg/` and compiles its ggml into `murr-engine`.
 
 ```
 zig build                      # zig-out/bin/murr and zig-out/bin/murr-engine
@@ -24,4 +24,4 @@ The design builds on [Handy](https://github.com/cjpais/Handy) by CJ Pais and its
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE). `murr-engine` includes ggml and the other code listed in [THIRD-PARTY-LICENSES.md](THIRD-PARTY-LICENSES.md).

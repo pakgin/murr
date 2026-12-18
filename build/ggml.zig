@@ -1,0 +1,125 @@
+//! ggml from transcribe.cpp's vendored copy, compiled as transcribe.cpp's CMake
+//! build compiles it for the CPU backend (ROADMAP.md section 7.3): the
+//! `ggml-base`, `ggml` and `ggml-cpu` targets in one static library, with
+//! llamafile's tinyBLAS on and OpenMP off. Accelerate and Metal need the macOS
+//! SDK lookup and arrive with it.
+
+const std = @import("std");
+
+/// `GGML_VERSION_*` in ggml/CMakeLists.txt and the `sha` in ggml/UPSTREAM, for
+/// the transcribe.cpp tag pinned in build.zig.zon.
+const version = .{ .major = 1, .minor = 1, .patch = 0 };
+const commit = "2ca3266";
+
+/// One CMake target: its sources under ggml/src and its own definitions.
+const Group = struct {
+    c: []const []const u8 = &.{},
+    cpp: []const []const u8 = &.{},
+    flags: []const []const u8 = &.{},
+};
+
+/// `ggml-base` in ggml/src/CMakeLists.txt.
+const base: Group = .{
+    .c = &.{ "ggml.c", "ggml-alloc.c", "ggml-quants.c" },
+    .cpp = &.{ "ggml.cpp", "ggml-backend.cpp", "ggml-backend-meta.cpp", "ggml-opt.cpp", "ggml-threading.cpp", "gguf.cpp" },
+};
+
+/// `ggml`, the backend registry. `GGML_USE_CPU` registers the compiled-in CPU backend.
+const registry: Group = .{
+    .cpp = &.{ "ggml-backend-dl.cpp", "ggml-backend-reg.cpp" },
+    .flags = &.{"-DGGML_USE_CPU"},
+};
+
+/// `ggml-cpu` in ggml/src/ggml-cpu/CMakeLists.txt, with `GGML_LLAMAFILE`, which
+/// transcribe.cpp forces on, and `GGML_CPU_REPACK`, which is ggml's default.
+const cpu_flags: []const []const u8 = &.{ "-DGGML_USE_LLAMAFILE", "-DGGML_USE_CPU_REPACK" };
+const cpu: Group = .{
+    .c = &.{ "ggml-cpu/ggml-cpu.c", "ggml-cpu/quants.c" },
+    .cpp = &.{
+        "ggml-cpu/ggml-cpu.cpp",        "ggml-cpu/repack.cpp",             "ggml-cpu/hbm.cpp",
+        "ggml-cpu/traits.cpp",          "ggml-cpu/amx/amx.cpp",            "ggml-cpu/amx/mmq.cpp",
+        "ggml-cpu/tiled/tiled.cpp",     "ggml-cpu/tiled/tiled-kernel.cpp", "ggml-cpu/binary-ops.cpp",
+        "ggml-cpu/unary-ops.cpp",       "ggml-cpu/vec.cpp",                "ggml-cpu/ops.cpp",
+        "ggml-cpu/llamafile/sgemm.cpp",
+    },
+    .flags = cpu_flags,
+};
+const cpu_arm: Group = .{ .c = &.{"ggml-cpu/arch/arm/quants.c"}, .cpp = &.{"ggml-cpu/arch/arm/repack.cpp"}, .flags = cpu_flags };
+const cpu_x86: Group = .{ .c = &.{"ggml-cpu/arch/x86/quants.c"}, .cpp = &.{"ggml-cpu/arch/x86/repack.cpp"}, .flags = cpu_flags };
+
+/// Returns the static library. `ggml_dir` is the `ggml/` directory of the
+/// transcribe.cpp package.
+pub fn library(
+    b: *std.Build,
+    ggml_dir: std.Build.LazyPath,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+) *std.Build.Step.Compile {
+    const module = b.createModule(.{
+        .target = cpuTarget(b, target),
+        .optimize = optimize,
+        .link_libc = true,
+        .link_libcpp = true,
+        // ggml trips UBSan in Debug builds; CMake builds it without sanitizers too.
+        .sanitize_c = .off,
+    });
+    const lib = b.addLibrary(.{ .name = "ggml", .root_module = module });
+
+    module.addIncludePath(ggml_dir.path(b, "include"));
+    module.addIncludePath(ggml_dir.path(b, "src"));
+    module.addIncludePath(ggml_dir.path(b, "src/ggml-cpu"));
+    module.addConfigHeader(b.addConfigHeader(.{
+        .style = .{ .cmake = ggml_dir.path(b, "src/ggml-version.h.in") },
+        .include_path = "ggml-version.h",
+    }, .{
+        .GGML_VERSION = std.fmt.comptimePrint("{d}.{d}.{d}", .{ version.major, version.minor, version.patch }),
+        .GGML_BUILD_COMMIT = commit,
+        .GGML_VERSION_MAJOR = version.major,
+        .GGML_VERSION_MINOR = version.minor,
+        .GGML_VERSION_PATCH = version.patch,
+    }));
+
+    // Definitions ggml/src/CMakeLists.txt adds to every target in the directory.
+    module.addCMacro("GGML_SCHED_MAX_COPIES", "4");
+    module.addCMacro("_XOPEN_SOURCE", "600");
+    switch (target.result.os.tag) {
+        .linux => module.addCMacro("_GNU_SOURCE", ""),
+        .macos => module.addCMacro("_DARWIN_C_SOURCE", ""),
+        else => {},
+    }
+
+    const src = ggml_dir.path(b, "src");
+    for ([_]Group{ base, registry, cpu }) |group| addGroup(b, module, src, group);
+    switch (target.result.cpu.arch) {
+        .aarch64 => addGroup(b, module, src, cpu_arm),
+        .x86_64 => addGroup(b, module, src, cpu_x86),
+        else => |arch| lib.step.dependOn(&b.addFail(b.fmt("ggml: no CPU backend sources for {t}", .{arch})).step),
+    }
+    return lib;
+}
+
+fn addGroup(b: *std.Build, module: *std.Build.Module, root: std.Build.LazyPath, group: Group) void {
+    // CMake builds ggml with c_std_11 and cxx_std_17 and keeps GNU extensions on.
+    for ([_]struct { []const []const u8, []const u8 }{ .{ group.c, "-std=gnu11" }, .{ group.cpp, "-std=gnu++17" } }) |pair| {
+        const files, const std_flag = pair;
+        if (files.len == 0) continue;
+        module.addCSourceFiles(.{
+            .root = root,
+            .files = files,
+            .flags = std.mem.concat(b.allocator, []const u8, &.{ &.{std_flag}, group.flags }) catch @panic("OOM"),
+        });
+    }
+}
+
+/// transcribe.cpp builds ggml for Apple silicon with `GGML_NATIVE` off: native
+/// tuning on an M2 or newer enables i8mm, ggml then compiles tinyBLAS out, and
+/// CPU inference runs 1.2 to 2.1 times slower (transcribe.cpp issue 194). A CPU
+/// model or features named with `-Dcpu` still win, as `-DGGML_NATIVE=ON` does
+/// there. The engine test on `ggml_cpu_has_matmul_int8` pins this.
+fn cpuTarget(b: *std.Build, target: std.Build.ResolvedTarget) std.Build.ResolvedTarget {
+    const apple_silicon = target.result.cpu.arch == .aarch64 and target.result.os.tag.isDarwin();
+    if (!apple_silicon or !target.query.isNativeCpu()) return target;
+    var query = target.query;
+    query.cpu_model = .baseline;
+    return b.resolveTargetQuery(query);
+}

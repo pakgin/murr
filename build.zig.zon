@@ -3,11 +3,18 @@
     .version = "0.0.0",
     .fingerprint = 0x1930511db78ce058, // Changing this has security and trust implications.
     .minimum_zig_version = "0.17.1",
-    .dependencies = .{},
+    .dependencies = .{
+        .transcribe_cpp = .{
+            .url = "https://github.com/handy-computer/transcribe.cpp/archive/refs/tags/v0.6.0.tar.gz",
+            .hash = "N-V-__8AACphnQbZxemgn2AEiFR00XR56N2jbg8rgB84hF0f",
+        },
+    },
     .paths = .{
         "build.zig",
         "build.zig.zon",
+        "build",
         "src",
         "LICENSE",
+        "THIRD-PARTY-LICENSES.md",
     },
 }
