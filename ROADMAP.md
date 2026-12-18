@@ -1,0 +1,1110 @@
+# handyz roadmap
+
+Status: draft, revised 2026-12-18.
+Working name: `handyz`, a placeholder that changes before any public release (see [Name](#14-name)).
+
+handyz is a local speech-to-text dictation tool for macOS and Linux, written in Zig. You hold a hotkey, speak, and the text is pasted into the focused app; audio never leaves the machine. It follows the workflow of [Handy](https://github.com/cjpais/Handy) and uses the same inference library, [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp). The design target is idle cost: the resident process holds no model and no inference runtime and wakes only on input, while the model runs in a worker process that exits when idle.
+
+Measurements behind the numbers in this document are in [docs/benchmarks.md](docs/benchmarks.md).
+
+## Contents
+
+1. [Goals and non-goals](#1-goals-and-non-goals)
+2. [Decisions](#2-decisions)
+3. [Architecture](#3-architecture)
+4. [Daemon and engine internals](#4-daemon-and-engine-internals)
+5. [Security and privacy](#5-security-and-privacy)
+6. [Repository layout](#6-repository-layout)
+7. [Build](#7-build)
+8. [Packaging and distribution](#8-packaging-and-distribution)
+9. [Performance budgets](#9-performance-budgets)
+10. [Testing](#10-testing)
+11. [Versioning](#11-versioning)
+12. [Milestones](#12-milestones)
+13. [Risks and open questions](#13-risks-and-open-questions)
+14. [Name](#14-name)
+15. [Credits](#15-credits)
+
+## 1. Goals and non-goals
+
+Goals for 1.0:
+
+1. Near-zero idle cost. The daemon links no inference code, runs no repeating timers while idle, and stays within the budgets in [section 9](#9-performance-budgets), which CI enforces.
+2. The core Handy workflow: hold or toggle a hotkey, speak, get pasted text. Also history, custom words, post-processing through a command or a built-in LLM client, and Whisper's translate-to-English task.
+3. Unix-style control. One binary is both daemon and CLI, and every action in the menu is also a socket command.
+4. macOS (Apple silicon, 15.0 or later) and Linux (X11, wlroots compositors, GNOME and KDE on Wayland).
+5. One plain TOML config file, plus a few menu toggles stored separately so the file is never rewritten by the program.
+
+Out of scope before 1.0:
+
+- A settings window. The menu bar menu and the config file cover settings.
+- Windows. Platform code sits behind interfaces, so adding Windows means adding a `platform/windows/` directory.
+- Live partial text while speaking. transcribe.cpp has a streaming API (`transcribe_stream_*`), so this stays possible later.
+- GPU inference on Linux. Linux uses ggml's CPU backend.
+- An overlay pill on Linux.
+- Intel Macs.
+- Telemetry, update checks, accounts. The only network traffic is model downloads and, when configured, the LLM post-processing request.
+
+## 2. Decisions
+
+| Area | Decision | Reason |
+| --- | --- | --- |
+| Engine library | transcribe.cpp 0.6.x (MIT), GGUF models | One C API covers Whisper, Parakeet, Moonshine and Silero VAD on ggml. Weights are memory-mapped on CPU and Metal. It is Handy's engine, so models and behavior match. |
+| Process model | Inference in a separate `handyz-engine` worker | The daemon never links ggml. Unloading means the worker exits, which returns all of its memory. A crash or GPU hang in the engine does not take the daemon down, and the worker needs no OS permissions. |
+| Engine families | Whisper and Silero VAD first, Parakeet and Moonshine in v0.6 | Families are a build option (`-Dfamilies=`); adding one needs no engine code. |
+| Build | Pure `build.zig`, including transcribe.cpp and ggml | One toolchain and pinned dependencies through `build.zig.zon`. The cost is keeping our source lists in step with upstream CMake ([7.3](#73-engine-build)). |
+| Zig | 0.17.1, pinned | Latest stable release (2026-11-02). fx pins the same version. |
+| macOS floor | 15.0, arm64 only | Zig 0.17.1's standard library supports macOS 15.0 to 27.0 (`lib/std/Target.zig`). |
+| macOS UI code | About 400 lines of Objective-C behind a C API | Zig 0.17.1 compiles `.m` files with `-fobjc-arc` and links AppKit (tested). Plain AppKit code is easier to review than runtime `objc_msgSend` calls from Zig. |
+| Default macOS hotkey | Ctrl+Option+Space, hold-or-toggle, Carbon `RegisterEventHotKey` | No Input Monitoring prompt, and it keeps working while Secure Event Input is on. macOS 15 rejects Carbon hotkeys whose only modifiers are Option or Shift. |
+| Linux D-Bus | Small pure-Zig client | Needed for the tray and the portals. Avoids a libdbus dependency in the tarball. |
+| Linux UI | StatusNotifierItem tray and `status --follow` | Handy turns its Linux overlay off by default because of focus bugs. |
+| Config | TOML via sam701/zig-toml, plus a machine-written overrides file | TOML is familiar to users; the overrides file keeps menu toggles out of the user's commented file. |
+| History | JSONL file | Append-only, greppable, and needs no SQLite. |
+| Distribution | macOS: signed and notarized `.app` through a Homebrew cask. Linux: tarball and Nix flake. | Signing keeps permission grants across updates; Homebrew requires it for casks. |
+| License | MIT | Same as Handy and transcribe.cpp. |
+
+## 3. Architecture
+
+### 3.1 Processes
+
+```
+        hotkey · menu · CLI
+                │
+┌───────────────▼────────────────┐   framed binary    ┌──────────────────────────┐
+│ handyz daemon (long-running)   │◄──────────────────►│ handyz-engine (worker)   │
+│ loop, session, trigger         │   socketpair       │ transcribe.cpp + ggml    │
+│ audio capture, inject, ui      │                    │ VAD + STT, one model     │
+│ ipc server, config, history    │                    │ no permissions, no net   │
+└──────┬─────────────────┬───────┘                    └──────────────────────────┘
+       │ unix socket     │ spawn, short-lived
+  handyz <command>    handyz _llm · handyz model pull · user post_process commands
+```
+
+| Process | Lifetime | Owns |
+| --- | --- | --- |
+| `handyz daemon` (on macOS, the app itself) | Login to logout | OS permissions, audio capture, hotkeys, UI, the socket, config, history. Links no inference code. |
+| `handyz-engine` | From the first recording until `engine.idle_secs` after the last job | The model, the VAD model, all ggml and Metal state. Receives PCM, returns text. |
+| Helpers: `handyz _llm`, `handyz model pull`, user commands | One request | Network and TLS state, user scripts. Keeps HTTP code paths out of the daemon's resident memory between uses. |
+| CLI clients: `handyz toggle`, `handyz status`, and so on | One request | Nothing. Connect, send, print, exit. |
+
+The daemon and the engine are separate executables rather than one binary with an `engine` subcommand. That way the daemon contains no C++ runtime, no ggml static initializers and no embedded Metal library, so its binary and idle footprint stay small. On macOS both are signed Mach-O files inside the bundle.
+
+### 3.2 Comparison with Handy
+
+Handy 0.10.3 (2026-12-07) is the reference design. Rows marked "same" follow Handy directly; the others differ for the reason given.
+
+| Concern | Handy 0.10 | handyz | Why |
+| --- | --- | --- | --- |
+| Shell | Tauri v2, web frontend in a WebKit webview | AppKit status item and Core Graphics panel on macOS, SNI tray on Linux, no web content | The webview helpers are most of Handy's idle memory ([benchmarks](docs/benchmarks.md)). |
+| Settings | Settings window | TOML file and menu toggles | Scope. |
+| Audio capture | `handy-recorder` on a cpal fork, `rubato` resampling | AudioQueue delivering 16 kHz mono float on macOS; PulseAudio simple API on Linux | The OS converts the format, so there is no resampler in our code. |
+| VAD | Silero VAD v6.2 GGUF through transcribe.cpp | Same, inside the worker | Same. |
+| Inference | transcribe.cpp in a supervised child process with CPU fallback | `handyz-engine`, same structure | Same, plus the worker exits on idle unload. |
+| Model unload | Never, immediately, 2, 5 (default), 10 or 15 minutes, 1 hour | `engine.idle_secs`, default 300 | Same default. |
+| Activation | Toggle, push-to-talk, hold-or-toggle (300 ms) | Same three modes and threshold | Same. |
+| Shortcuts | `handy-keys` on macOS and Windows, Tauri plugin on Linux, Carbon fallback under Secure Input | Carbon by default on macOS, listen-only event tap for modifier-only keys; portal, X11, evdev or compositor binds on Linux | Carbon needs no permission prompt. |
+| Text output | Clipboard plus `enigo` keystroke; on Linux, shells out to wtype, dotool, ydotool or xdotool; "Reliable Paste" waits for the clipboard read | Native protocols per platform, no external tools by default; same read-detection idea | Native calls need no extra packages and report precise errors. |
+| Remote control | Single-instance plugin forwards CLI flags; SIGUSR2 toggles | Unix socket, newline-delimited JSON | Supports replies, status streams and scripting. |
+| Post-processing | Built-in LLM providers, Apple Intelligence, a transcription hook executable | Command steps and a built-in OpenAI- and Anthropic-format client | No Apple Intelligence before 1.0. |
+| History | SQLite plus WAV files | JSONL, audio optional | No SQLite dependency. |
+| Models | 88-entry catalog of GGUFs from huggingface.co/handy-computer | Small curated subset of the same GGUFs, pinned revisions and SHA-256 | Fewer families compiled in. |
+
+### 3.3 One dictation, end to end
+
+1. The user holds Ctrl+Option+Space. Carbon delivers `kEventHotKeyPressed` on the main thread, and `trigger` emits `press`.
+2. `session` moves from idle to recording. It opens the microphone, plays the start cue, shows the pill, registers Escape as a temporary cancel hotkey, creates a job and asks `supervisor` for an engine. If no worker is running, the supervisor spawns `handyz-engine` and sends `load`, which overlaps with the user speaking.
+3. The audio thread writes 16 kHz float frames into a lock-free ring and wakes the loop about every 20 ms. The loop drains the ring, keeps a 16-bit copy of the utterance, computes RMS for the pill and forwards the frames to the worker. The worker reads frames while its model is still loading, so nothing waits on the load.
+4. The worker feeds each frame to the streaming VAD (`transcribe_vad_stream_feed`) and buffers it.
+5. The user releases the key after holding it for more than 300 ms, so `trigger` emits `stop`. `session` closes the microphone and sends `end`.
+6. The worker flushes the VAD, keeps only speech segments with 200 ms of padding, and returns `no_speech` if there are none. Otherwise it calls `transcribe_run` with the language, task and vocabulary, and returns `result`.
+7. `textproc` applies replacements and the trailing space, then the post-processing steps if this job asked for them.
+8. `inject` pastes the text ([4.6](#46-text-output)), `history` appends a record, the stop cue plays, the pill hides and status subscribers receive `idle`.
+9. `supervisor` arms a one-shot idle timer. After `engine.idle_secs` with no job, it sends `shutdown` and the worker exits.
+
+## 4. Daemon and engine internals
+
+### 4.1 Event loop and threads
+
+All daemon state lives on one thread, the core, which handles events one at a time and needs no locks. Other threads only move bytes and wake the core.
+
+| Thread | Runs | Talks to the core through |
+| --- | --- | --- |
+| Main (core) | Run loop, session and engine state machines, IPC, hotkeys, UI, injection, engine socket I/O, child processes | It is the core. |
+| Audio | AudioQueue callback (macOS) or `pa_simple_read` loop (Linux). Copies samples into the ring; never allocates or locks. | SPSC ring and `loop.wake()` |
+
+`loop.zig` defines the run-loop interface; each platform implements it:
+
+```zig
+pub const Loop = struct {
+    pub fn addFd(self: *Loop, fd: posix.fd_t, events: Events, ctx: *anyopaque, cb: FdCallback) !FdHandle;
+    pub fn removeFd(self: *Loop, h: FdHandle) void;
+    /// One-shot only. There are no repeating timers in the daemon.
+    pub fn addTimer(self: *Loop, after_ms: u32, ctx: *anyopaque, cb: TimerCallback) !TimerHandle;
+    pub fn cancelTimer(self: *Loop, h: TimerHandle) void;
+    /// Thread-safe and async-signal-safe.
+    pub fn wake(self: *Loop) void;
+    pub fn run(self: *Loop) !void;
+};
+```
+
+- macOS: `CFRunLoop` on the main thread, file descriptors through `CFFileDescriptor`, timers through one-shot `CFRunLoopTimer`, and wake through a `CFRunLoopSource` plus `CFRunLoopWakeUp`. It must be the main thread's run loop because AppKit, Carbon hotkeys and event taps deliver there.
+- Linux: `poll(2)` over all file descriptors, one `timerfd` reprogrammed to the earliest deadline, and an `eventfd` for wake.
+- Signals go through a self-pipe on both platforms: SIGHUP reloads config, SIGTERM and SIGINT shut down in order (cancel the recording, stop the worker, remove the socket), SIGCHLD reaps helpers, and SIGPIPE is ignored.
+- The only periodic work is the pill redraw (30 Hz) and the status level stream (10 Hz). Both run only while recording.
+
+Zig 0.16 made all I/O take an explicit `std.Io`. The daemon creates one `std.Io.Threaded` at startup and passes it to modules for file and socket operations. Readiness is handled by our loop because it has to integrate with `CFRunLoop`.
+
+### 4.2 State machines
+
+There are three state machines, kept separate so each can be tested alone.
+
+The recorder (`session.zig`) has two states:
+
+| State | Event | Action | Next |
+| --- | --- | --- | --- |
+| idle | `start` (hotkey, IPC, pill) | Open mic, start cue, show pill, register Escape, create job, `supervisor.ensure()` | recording |
+| recording | `stop` (release, toggle, IPC, pill check, `audio.max_record_secs`) | Close mic, send `end` for the job | idle |
+| recording | `cancel` (Escape, IPC, pill X) | Close mic, cancel the job, cancel cue | idle |
+| recording | `device_lost` | Close mic, send `end` (transcribe what was captured), error cue | idle |
+| idle | `stop` or `cancel` | None; IPC reply `not_recording` | idle |
+
+Jobs move through `queued → transcribing → post_processing → injecting → done`, or end as `failed` or `cancelled`. A new recording can start while the previous job is still transcribing. Jobs finish in the order they were created, and injection is serialized. At most two jobs can be unfinished; a third `start` is refused with an error cue.
+
+The engine supervisor (`supervisor.zig`):
+
+```
+absent ─ensure─► spawning ─hello─► loading ─loaded─► ready ◄──► busy
+   ▲                                                   │
+   └──────── exit ◄── stopping ◄── idle timer / model change / quit
+crashed ─► backoff (0.5 s, 1 s, 2 s, ... max 30 s) ─► absent
+```
+
+- The idle timer is armed when the worker is ready with no jobs and cancelled when a job arrives.
+- A model or backend change waits for the current job, stops the worker, and loads the new model on the next job.
+- Watchdog: each job has a deadline of 10 s plus twice its audio length. On expiry the supervisor kills the worker, respawns it, and retries the job once from the daemon's 16-bit copy.
+- After two crashes within 60 s on Metal, the next spawn uses `--backend cpu` and status reports `degraded`. Handy added the same fallback in PR #2208.
+
+The trigger (`trigger.zig`) is a pure function of mode, key events and timestamps, tested with a fake clock:
+
+- `hold`: press starts, release stops.
+- `toggle`: each press toggles, release is ignored.
+- `hold_or_toggle` (default): press starts. On release, if the key was held at least `hold_threshold_ms` (300), recording stops; otherwise it continues until the next press.
+- Repeated presses while the key is down are ignored. On X11 the daemon calls `XkbSetDetectableAutoRepeat` so auto-repeat does not produce fake releases (Handy #1539).
+
+### 4.3 Audio capture
+
+```zig
+pub const Capture = struct {
+    pub fn open(self: *Capture, device: ?[]const u8, ring: *Ring, loop: *Loop) !void;
+    pub fn close(self: *Capture) void;
+    pub fn listDevices(gpa: Allocator) ![]Device;
+};
+```
+
+All backends deliver 16 kHz mono `f32`.
+
+- macOS: `AudioQueueNewInput` with 16 kHz mono packed Float32. AudioQueue accepts this format and converts from the device rate (checked locally; conversion quality is checked against a reference resampler in v0.1). Three buffers of 20 ms. The device is selected by UID through `kAudioQueueProperty_CurrentDevice`. A property listener on the default input device raises `device_lost`.
+- Linux: the PulseAudio simple API (`pa_simple_new` with `PA_STREAM_RECORD`, `PA_SAMPLE_FLOAT32LE`, 16000 Hz, 1 channel) on a reader thread. It runs on PipeWire through pipewire-pulse. `libpulse-simple.so.0` is loaded with `dlopen`.
+- `file:<path>`: reads a WAV and plays it into the ring in real time or as fast as possible. Tests, benchmarks and `handyz transcribe` use it.
+
+The ring is single-producer, single-consumer, lock-free, with a capacity of 32768 samples (2 s). Overflow drops the oldest samples and increments a counter shown in `status`. The utterance copy is 16-bit and grows in 1 s chunks up to `audio.max_record_secs` (default 300, at most 9.6 MB). It is freed when the job finishes.
+
+`audio.mic` is `on_demand` by default: the microphone is open only while recording, so the macOS recording indicator shows only then and idle has no audio wakeups. `always_on` keeps the stream open with a 500 ms pre-roll so the first syllable is never clipped, at the cost of constant wakeups. v0.1 measures mic-open latency for `on_demand`.
+
+The start cue plays while the microphone opens. Samples captured during the cue's known duration are zeroed so the cue never reaches the VAD.
+
+### 4.4 Engine worker and protocol
+
+`handyz-engine` is a Zig program linking transcribe.cpp. It has two threads: a reader that decodes frames from fd 3 and sets an atomic cancel flag on `cancel`, and a compute thread that runs VAD and transcription. `transcribe_set_abort_callback` reads the cancel flag.
+
+The daemon starts it with `posix_spawn`, passing one end of `socketpair(AF_UNIX, SOCK_STREAM)` as fd 3, stdin from `/dev/null`, and stderr into the daemon log with an `[engine]` prefix:
+
+```
+handyz-engine --fd 3 --backend auto|metal|cpu --threads N
+```
+
+Each frame is a little-endian `u32` length, a `u8` type, and a payload of at most 1 MiB. Payloads are fixed structs and length-prefixed strings encoded by `proto/engine.zig`; there is no JSON on this path. Both binaries ship together, so a protocol version mismatch means a broken install: the daemon logs it and refuses to use the worker.
+
+| Direction | Message | Fields |
+| --- | --- | --- |
+| daemon → engine | `hello` | `proto: u16` |
+| | `load` | `model_path`, `vad_model_path`, `backend`, `n_threads` |
+| | `begin` | `job_id: u32`, `language` (`auto` or ISO 639-1), `task` (`transcribe`/`translate`), `vocabulary: []str`, `prompt`, `vad {threshold, pad_ms}` |
+| | `audio` | `job_id`, `samples: []f32` |
+| | `end`, `cancel` | `job_id` |
+| | `shutdown` | none |
+| engine → daemon | `hello` | `proto`, `transcribe_version`, `transcribe_commit` |
+| | `loaded` | `arch`, `variant`, `backend`, capability bits (translate, vocabulary, languages), `load_ms` |
+| | `vad` | `job_id`, `speech_start` or `speech_end`, `at_ms` |
+| | `result` | `job_id`, `text`, `detected_language`, `audio_ms`, `speech_ms`, timings (`vad_ms`, `stt_ms`, `total_ms`) |
+| | `no_speech` | `job_id` |
+| | `error` | `job_id` (0 if none), `code`, `message` |
+
+The engine maps messages to the transcribe.cpp C API like this:
+
+- Startup: `transcribe_log_set` with a callback that filters by level and writes to stderr, then `transcribe_init_backends_default`.
+- `load`: `transcribe_model_load_params_init` and `transcribe_model_load_file` for the STT model and the VAD model, then `transcribe_session_init`, `transcribe_vad_session_init`, and `transcribe_model_get_capabilities`.
+- `begin` and `audio`: `transcribe_vad_stream_feed` per frame; samples are appended to the job buffer.
+- `end`: `transcribe_vad_stream_flush` and `transcribe_vad_get_segment` to collect speech, then `transcribe_run` with `transcribe_run_params` (task, language, vocabulary, prompt). Text comes from `transcribe_full_text`, plus `transcribe_detected_language` and `transcribe_get_timings`. Finally `transcribe_vad_stream_reset`.
+- `shutdown`: `transcribe_session_free`, `transcribe_vad_session_free`, `transcribe_model_free`, exit 0.
+
+Model weights are memory-mapped from the GGUF file on CPU and Metal, so they are clean file-backed pages that the OS can reclaim and that do not count in macOS `phys_footprint`. A mapped file must never be rewritten in place (the process gets SIGBUS), so downloads always write a new file and rename it over the old one.
+
+Bindings are hand-written `extern` declarations in `src/engine/c.zig` for the 30 or so functions and structs we use. `@cImport` is deprecated since Zig 0.16 and the TranslateC build step since 0.17, and a short hand-written file is easy to review. `src/engine/abi_test.zig` compares `@sizeOf` and `@alignOf` of each mirrored struct against `transcribe_abi_struct_size` and `transcribe_abi_struct_align`, so an ABI change in a transcribe.cpp upgrade fails `zig build test`.
+
+The daemon knows only the protocol. A different engine would be a different worker binary that speaks it, selected with `engine.path`. There is no in-process engine interface.
+
+### 4.5 Models
+
+The catalog is `src/models/catalog.zon`, compiled into the daemon with `@import`:
+
+```zig
+.{
+    .id = "parakeet-tdt-0.6b-v3",
+    .quant = "Q4_K_M",
+    .family = .parakeet,
+    .role = .stt,
+    .languages = .{ "bg", "cs", "da", "de", "el", "en", "es", "et", "fi", "fr", "hr", "hu", "it",
+                    "lt", "lv", "mt", "nl", "pl", "pt", "ro", "ru", "sk", "sl", "sv", "uk" },
+    .bytes = 485_000_000, // exact value and hash filled in from the pinned revision
+    .sha256 = "<hex>",
+    .url = "https://huggingface.co/handy-computer/parakeet-tdt-0.6b-v3-gguf/resolve/<rev>/parakeet-tdt-0.6b-v3-Q4_K_M.gguf",
+    .license = "CC-BY-4.0",
+    .capabilities = .{ .translate = false, .vocabulary = true },
+}
+```
+
+Initial entries (Q8_0 sizes from the transcribe.cpp and Handy catalogs):
+
+| Model | Size | Languages | License | From |
+| --- | --- | --- | --- | --- |
+| `silero-vad-v6.2` | about 1 MB | n/a | MIT | v0.1, required |
+| `whisper-base.en` | 85 MB | English | MIT | v0.1, tests |
+| `whisper-small` | 270 MB | 99 | MIT | v0.1, default until v0.6 |
+| `whisper-large-v3-turbo` | 886 MB | 99 | MIT | v0.6 |
+| `parakeet-tdt-0.6b-v3` | 740 MB (Q4_K_M 485 MB) | 25 European | CC-BY-4.0 | v0.6 |
+| `parakeet-tdt-0.6b-v2` | 730 MB | English | CC-BY-4.0 | v0.6 |
+| `moonshine-base`, `moonshine-tiny` | 77 MB, 35 MB | English | MIT | v0.6 |
+
+Moonshine's older non-streaming models for other languages use a non-commercial license and are left out of the catalog. v0.6 picks the default model by benchmark ([milestones](#12-milestones)).
+
+Files live in `$XDG_DATA_HOME/handyz/models/<id>-<quant>.gguf` (default `~/.local/share/handyz/models` on both platforms). `model.paths` adds read-only directories to search, for example Handy's model folder so its downloads can be reused. `model.id` can also be a path to any `.gguf`, which skips the catalog and the checksum.
+
+`handyz model pull <id>[:quant]` uses `std.http.Client` (TLS from `std.crypto.tls`, system root certificates) and follows redirects. It resumes a `.partial` file with a Range request, hashes as it writes with `std.crypto.hash.sha2.Sha256`, then fsyncs and renames. A checksum mismatch deletes the partial file. The model's license is printed on first download because CC-BY-4.0 requires attribution. When the menu asks for a model that isn't installed, the daemon runs `handyz model pull` as a child and reports progress through `status`. `model list`, `model use`, `model rm` and `model verify` round out the command.
+
+### 4.6 Text output
+
+```zig
+pub const Injector = struct {
+    /// Asynchronous; `done` runs on the loop when the text is delivered or the attempt ends.
+    pub fn inject(self: *Injector, text: []const u8, opts: InjectOptions, done: DoneCallback) !void;
+};
+```
+
+`output.method` is one of:
+
+- `paste` (default): put the text on the clipboard, send the paste keys, restore the clipboard.
+- `type`: synthesize the text as key events.
+- `clipboard`: copy only.
+- `none`: history and stdout only.
+- `command`: run `output.command` with the text on stdin. This is the escape hatch for setups the native backends don't cover, for example `["wtype", "-"]`.
+
+Other options are `output.paste_keys` (`cmd+v` on macOS; `shift+insert` on Linux, as in Handy), `output.restore_clipboard`, `output.submit` (`none`, `enter`, `ctrl+enter`, `cmd+enter`) and `output.trailing_space`.
+
+The macOS paste sequence follows Handy's Reliable Paste (`paste_tx/`, issue #502), which waits for proof that the target app read the clipboard instead of sleeping for a fixed delay:
+
+1. Snapshot `NSPasteboard`: for each item and each type whose data is available, copy the bytes. If the snapshot would exceed 16 MiB, skip restoring and log it. Record `changeCount`.
+2. Clear the pasteboard and write one item through an `NSPasteboardItemDataProvider` for `public.utf8-plain-text`, with the `org.nspasteboard.TransientType` and `org.nspasteboard.AutoGeneratedType` markers so clipboard managers ignore it. Record the new `changeCount`.
+3. Post Cmd-V with `CGEventPost(kCGHIDEventTap, ...)`. This needs Accessibility, which is checked first with `AXIsProcessTrusted`.
+4. Wait for the provider callback, which means the target read the text, or for a 1000 ms timeout. Only reads after step 3 count.
+5. If `changeCount` is still ours, restore the snapshot. If another app wrote to the pasteboard in the meantime, leave it alone.
+6. Send `output.submit` keys if set.
+
+Without Accessibility, the text is copied and the pill shows "Copied, press ⌘V". The text is never dropped.
+
+`type` on macOS uses `CGEventKeyboardSetUnicodeString` in chunks of 20 UTF-16 units, which does not depend on the keyboard layout.
+
+On Linux, `platform/linux/session.zig` picks backends at runtime from `XDG_SESSION_TYPE`, `WAYLAND_DISPLAY`, the advertised Wayland globals and the available portals:
+
+| Session | Clipboard | Key events |
+| --- | --- | --- |
+| X11 | Own `CLIPBOARD` and `PRIMARY`; a `SelectionRequest` tells us the target read it | XTest (`libXtst`) |
+| wlroots (sway, Hyprland, niri, river) | `ext-data-control-v1`, or `zwlr-data-control-v1` on older compositors | `zwp_virtual_keyboard_v1` with an uploaded keymap |
+| KDE Plasma 6 | `ext-data-control-v1` (KWin 6.7) | RemoteDesktop portal with libei |
+| GNOME | Clipboard portal inside the RemoteDesktop session (to verify in v0.9) | RemoteDesktop portal with libei |
+| Any, opt-in | n/a | `/dev/uinput` (needs the `input` group or a udev rule) |
+
+The RemoteDesktop portal session asks for the keyboard device type with `persist_mode = 2`, and the restore token is saved to `$XDG_STATE_HOME/handyz/portal-token`, so the approval dialog appears once. Both `CLIPBOARD` and `PRIMARY` are set where the protocol allows, as Handy does.
+
+### 4.7 Hotkeys
+
+```toml
+[hotkey]
+dictate = "ctrl+option+space"
+dictate_post = "ctrl+option+shift+space"   # same, with post-processing
+cancel = "escape"                          # grabbed only while recording
+mode = "hold_or_toggle"
+hold_threshold_ms = 300
+backend = "auto"
+```
+
+Chords use one grammar on both platforms: modifiers `ctrl`, `option` (alias `alt`), `shift`, `cmd` (alias `super`), side-specific variants such as `right_option`, and `fn`, followed by a key name. A chord can also be a modifier alone (`fn`, `right_option`).
+
+macOS backends:
+
+- `carbon`, the default for chords: `RegisterEventHotKey` with an event handler for `kEventHotKeyPressed` and `kEventHotKeyReleased`, which gives the key-up needed for hold-to-talk. It needs no permission and keeps working while Secure Event Input is on (in password fields, for example), where event taps stop receiving keys (Handy #1578). macOS 15 rejects Carbon hotkeys whose only modifiers are Option or Option+Shift with error -9868 ([Apple forum thread 763878](https://developer.apple.com/forums/thread/763878)). Apple reported this relaxed in 15.2, but later reports say it still fails intermittently, so config validation requires Ctrl or Cmd in Carbon chords and explains why.
+- `eventtap`, for modifier-only keys: a listen-only `CGEventTapCreate` (`kCGEventTapOptionListenOnly`) on `kCGEventFlagsChanged`. It needs Input Monitoring, checked with `CGPreflightListenEventAccess` and requested with `CGRequestListenEventAccess`. For `fn`, the tap matches keycode `kVK_Function` (0x3F) together with `kCGEventFlagMaskSecondaryFn`. Only Apple keyboards send it, and a listen-only tap cannot stop the Globe action, so the docs tell fn users to set "Press 🌐 key to" Do Nothing. The tap re-enables itself on `kCGEventTapDisabledByTimeout`. handyz never creates an active tap, because revoking Accessibility while an active tap runs can freeze input (Handy #1281).
+
+Linux backends:
+
+- `portal`: `org.freedesktop.portal.GlobalShortcuts` version 2. The daemon calls `CreateSession` and `BindShortcuts` with a preferred trigger; `Activated` becomes press and `Deactivated` becomes release. Available on GNOME 48 or later, KDE and Hyprland. It is not yet verified that `Deactivated` always means key release on GNOME and KDE. If it doesn't, hold mode is unavailable there, the mode falls back to toggle, and `doctor` says so.
+- `x11`: `XGrabKey` on the root window for the chord, once for every combination of the lock modifiers (Num Lock, Caps Lock), plus `XkbSetDetectableAutoRepeat`.
+- `evdev`: reads `/dev/input/event*`. It needs the `input` group, which grants the same access a keylogger has, so it is opt-in only.
+- `none`: the compositor binds commands. For sway: `bindsym --no-repeat Ctrl+Alt+space exec handyz start` and `bindsym --release Ctrl+Alt+space exec handyz stop`.
+
+### 4.8 User interface
+
+On macOS the UI is `src/platform/macos/ui/ui.m` (Objective-C, ARC) behind this C API:
+
+```c
+typedef struct {
+    void (*on_menu)(void *ctx, int item, const char *value);
+    void (*on_pill)(void *ctx, int action);   /* 0 = cancel, 1 = stop */
+    void *ctx;
+} ui_callbacks;
+
+int  ui_init(const ui_callbacks *cb);
+void ui_set_state(int state, const char *detail);   /* idle, recording, transcribing, error */
+void ui_set_level(float rms);                       /* 0..1, at most 30 Hz, only while recording */
+void ui_set_menu(const ui_menu *menu);              /* models, languages, mode, toggles */
+void ui_notify(const char *title, const char *body);
+void ui_set_login_item(bool enabled);               /* SMAppService.mainApp */
+void ui_shutdown(void);
+```
+
+The status item is an `NSStatusItem` with a template image drawn in code, so there are no image assets. It has three states: idle (outline), recording (filled) and error (badge). The menu:
+
+```
+Idle · whisper-small · engine unloaded
+──────────────────────
+Start dictation            ⌃⌥Space
+Model                    ▸ installed models (✓ current), Download…
+Language                 ▸ from ui.menu_languages
+Mode                     ▸ Hold or toggle · Hold · Toggle
+Post-processing          ▸ Off · profile names
+Pause hotkeys
+──────────────────────
+Copy last transcript
+Open history
+Open config
+Unload model now
+──────────────────────
+Launch at login
+Permissions…               (shown only when one is missing)
+Quit
+```
+
+Every menu item calls the same handler as the matching IPC command. Toggles persist through `config set`, which writes the overrides file ([4.13](#413-configuration)).
+
+The pill is an `NSPanel` subclass with these properties:
+
+- Style mask `borderless | nonactivatingPanel`; `canBecomeKey` returns NO and `becomesKeyOnlyIfNeeded` is YES, so clicking it never takes focus from the app being typed into.
+- Level `NSStatusWindowLevel`; collection behavior `canJoinAllSpaces | fullScreenAuxiliary | stationary | ignoresCycle`; `hidesOnDeactivate` NO, so it shows over full-screen apps and on every Space.
+- Size 180×36 pt, bottom center of the screen that contains the pointer.
+- Drawn in `drawRect:` with Core Graphics: an X button on the left, a 24-bar waveform from the last 24 RMS values, and a check button on the right. X maps to `cancel` and the check to `stop`. In hold mode the buttons are hidden and the pill is only an indicator.
+
+The pill is created once and hidden with `orderOut:` when idle. The skeleton measurement showed hiding and destroying differ by 0.4 MB, which is not worth the recreation cost. Its 30 Hz redraw timer exists only while recording. `ui.pill = false` disables it.
+
+Permissions are requested at first use: the mic prompt comes from the first `AudioQueueStart`, Accessibility from the first paste, and Input Monitoring from enabling an event-tap hotkey. When one is missing, the "Permissions…" item opens an alert with a button to the matching System Settings pane (`x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone`, `?Privacy_Accessibility`, `?Privacy_ListenEvent`).
+
+On Linux the tray implements `org.kde.StatusNotifierItem` with `IconPixmap` (32×32 ARGB32 drawn in code) and `com.canonical.dbusmenu` for the same menu, registered with `org.kde.StatusNotifierWatcher`. GNOME shows SNI icons only with the AppIndicator extension (Ubuntu enables it by default). Without a watcher, the tray is skipped and `doctor` explains why. Errors are shown through `org.freedesktop.Notifications`.
+
+### 4.9 Feedback
+
+Three cues (start, stop, error) are synthesized at startup as 16-bit PCM: two rising 60 ms sine tones, two falling tones, and two low tones, about 10 KB in total. They play through an AudioQueue output on macOS and `pa_simple` playback on Linux. Options are `feedback.sounds`, `feedback.volume`, and `feedback.sound_dir` for custom WAV files.
+
+`handyz status --follow` prints one JSON object per line on every change:
+
+```json
+{"state":"recording","since":"2026-12-18T10:21:07.412Z","model":"whisper-small:Q8_0","engine":"ready","level":0.42}
+```
+
+`level` is included at 10 Hz only while recording, and `--no-level` turns it off. `contrib/` has examples for waybar, sketchybar and tmux.
+
+### 4.10 Text processing and post-processing
+
+After a `result`, the text goes through these steps in order:
+
+1. `text.replace` rules, in order. `match = "word"` matches case-insensitively at word boundaries, `"exact"` matches the literal string, and `"fuzzy"` uses Jaro-Winkler similarity of at least 0.9 on one- to three-word n-grams, an approach taken from Handy's `audio_toolkit/text.rs`.
+2. Filler-word removal, if `text.remove_fillers` is on.
+3. The trailing space, if `output.trailing_space` is on.
+4. Post-processing steps, only when the job was started with `dictate_post`, `--post`, or `post_process.always = true`.
+
+`text.vocabulary` is also sent to the engine when the model reports `TRANSCRIBE_FEATURE_VOCABULARY`, as Handy does (PR #2284).
+
+Each post-processing step reads the text on stdin and writes the new text to stdout. If a step fails or times out, the text from before that step is used, the error cue plays and history records the failure. A failed step never loses the transcript.
+
+- `command` steps run an argv array without a shell, with `HANDYZ_LANGUAGE`, `HANDYZ_MODEL` and `HANDYZ_APP` (the frontmost app's bundle ID or `WM_CLASS`) in the environment. The default timeout is 30 s, matching Handy's transcription hook.
+- `llm` steps run `handyz _llm --profile <name>` as a child. Two request formats are supported: `openai` (`POST {base_url}/chat/completions`) and `anthropic` (`POST {base_url}/v1/messages`). Any OpenAI-compatible server works, for example Ollama, LM Studio, OpenRouter or Groq. The API key comes from `api_key_env` or `api_key_command` (for example `["security", "find-generic-password", "-s", "handyz-llm", "-w"]`) and is never written to config, logs or history. The prompt template accepts `{{text}}`, `{{language}}` and `{{app}}`.
+
+Translation sets `task = "translate"` in `begin`. It is accepted only for models whose capabilities include translate (Whisper and Canary). For other models the menu item is disabled and config validation reports an error.
+
+### 4.11 History
+
+`$XDG_STATE_HOME/handyz/history.jsonl`, mode 0600, holds one record per job:
+
+```json
+{"v":1,"id":"0d2f8a1c9b3e4f05","ts":"2026-12-18T10:21:07.412Z","audio_ms":5320,"speech_ms":4710,
+ "model":"whisper-small:Q8_0","language":"en","task":"transcribe","raw":"…","text":"…",
+ "post":["cleanup"],"output":"paste","injected":true,
+ "latency_ms":{"engine_wait":0,"vad":4,"stt":312,"post":0,"inject":71},"error":null}
+```
+
+- `id` is a 64-bit value from the millisecond timestamp and a counter, rendered as hex, so IDs sort by time.
+- `history.max_entries` defaults to 1000; 0 disables history. When the file reaches twice the limit, it is rewritten to the newest `max_entries` records (temp file, then rename).
+- `history.save_audio` defaults to false. When true, each record gets `audio/<id>.wav`, pruned along with its record.
+- Jobs that returned `no_speech` are not recorded.
+- Read history with `handyz last [--raw]`, `handyz history [-n 20] [--json]`, or the "Copy last transcript" menu item.
+
+### 4.12 IPC and CLI
+
+The socket is `$XDG_RUNTIME_DIR/handyz/sock` on Linux. On macOS it is `<user temp dir>/handyz/sock`, where the directory comes from `confstr(_CS_DARWIN_USER_TEMP_DIR)` so the app and a terminal agree even if `$TMPDIR` differs. The directory is 0700 and the socket 0600, and the daemon checks the peer UID (`SO_PEERCRED` on Linux, `getpeereid` on macOS) and closes connections from other users. The daemon takes `flock` on `<dir>/lock` to stay single-instance. If connecting fails and the lock is free, the stale socket is removed.
+
+The protocol is newline-delimited JSON, UTF-8, at most 64 KiB per line. On connect the server sends `{"hello":{"proto":1,"version":"0.2.0"}}`. Requests and replies look like this:
+
+```json
+{"id":1,"cmd":"start","args":{"post":true}}
+{"id":1,"ok":true,"result":{"job":42}}
+{"id":2,"cmd":"stop"}
+{"id":2,"ok":false,"error":{"code":"not_recording","message":"no recording in progress"}}
+```
+
+| Command | Arguments | Result |
+| --- | --- | --- |
+| `start` | `post?`, `language?`, `task?` | `{job}` |
+| `stop`, `cancel` | none | `{job}` |
+| `toggle` | `post?` | `{state}` |
+| `status` | none | state, model, engine state, mode, queue length, warnings |
+| `subscribe` | `level?` | The connection becomes an event stream until closed. |
+| `last` | `raw?` | Last history record |
+| `history` | `n` | Records, newest first |
+| `model.list`, `model.use`, `model.unload` | `id` for `use` | Model info |
+| `config.reload`, `config.show`, `config.set` | `key`, `value` for `set` | Effective config with the source of each key |
+| `doctor` | none | List of checks |
+| `quit` | none | `{}` |
+
+Error codes come from one table in `src/errors.zig` that IPC, logs and `doctor` all use.
+
+CLI commands and exit codes:
+
+```
+handyz start [--post] | stop | toggle [--post] | cancel
+handyz status [--follow] [--json] [--no-level]
+handyz last [--raw] | history [-n N] [--json]
+handyz once [--language xx] [--translate]       standalone: record until silence, print text
+handyz transcribe <file.wav> [--model id]       standalone: transcribe a file, print text
+handyz model list | pull <id>[:quant] | use <id> | rm <id> | verify
+handyz config show | edit | path | set <key> <value>
+handyz reload | doctor | version
+handyz daemon [--foreground]
+handyz service install | uninstall              login item (macOS) or systemd user unit (Linux)
+
+exit codes: 0 ok, 1 error, 2 usage, 3 daemon not running, 4 permission missing
+```
+
+`once` and `transcribe` run without the daemon, each spawning its own worker. `once` stops after `vad.once_silence_ms` (default 1200) of silence following speech, or on Ctrl-C. On macOS it records with the terminal's microphone permission, because TCC charges access to the responsible process, which is the terminal.
+
+When the daemon is not running, commands that need it start it. On macOS they run `open -g -b <bundle-id>` through LaunchServices, so the app, not the terminal, is the responsible process for TCC; a symlinked binary run from a terminal is attributed to the terminal (Apple DTS, forum thread 731504). On Linux they run `systemctl --user start handyz` if the unit is installed, and otherwise spawn `handyz daemon` detached with `setsid`.
+
+### 4.13 Configuration
+
+The file is `$XDG_CONFIG_HOME/handyz/config.toml` (default `~/.config/handyz/config.toml` on both platforms). sam701/zig-toml parses it into the `Config` struct in `src/config/schema.zig`, which holds every key and default in one place. A missing file means all defaults.
+
+Settings are layered from lowest to highest priority:
+
+1. Built-in defaults from `schema.zig`.
+2. `config.toml`, written by the user.
+3. `$XDG_STATE_HOME/handyz/overrides.toml`, written only by the menu and `config set`.
+4. Flags on the current CLI command.
+
+The overrides file exists so the program never rewrites the user's commented file. On reload, if a key's value in `config.toml` changed since the last load, the override for that key is dropped, so the most recent edit wins. `handyz config show` prints each effective value and where it came from.
+
+- Unknown keys produce a warning, also listed by `doctor`.
+- A type or validation error rejects the reload: the previous config stays active, the error cue plays and the log names the file and line.
+- On reload, hotkeys are re-registered immediately. A model or backend change takes effect after the current job, and an audio device change at the next recording.
+- `config_version = 1`. `src/config/migrate.zig` renames old keys and logs each change.
+
+Full example with the default values:
+
+```toml
+config_version = 1
+
+[model]
+id = "whisper-small"          # catalog id, or a path to a .gguf file
+quant = "Q8_0"
+language = "auto"             # "auto" or an ISO 639-1 code
+task = "transcribe"           # "translate" outputs English (Whisper and Canary only)
+paths = []                    # extra read-only directories to search for GGUF files
+
+[engine]
+idle_secs = 300               # worker exits after this many idle seconds; 0 = after every job, -1 = never
+preload = false               # start the worker when the daemon starts
+backend = "auto"              # "auto", "metal", "cpu"
+threads = 0                   # 0 lets transcribe.cpp choose
+path = ""                     # alternative worker binary that speaks the engine protocol
+
+[hotkey]
+dictate = "ctrl+option+space"
+dictate_post = "ctrl+option+shift+space"
+cancel = "escape"
+mode = "hold_or_toggle"       # "hold", "toggle", "hold_or_toggle"
+hold_threshold_ms = 300
+backend = "auto"              # macOS: "carbon", "eventtap"; Linux: "portal", "x11", "evdev", "none"
+
+[audio]
+device = ""                   # empty = system default input
+mic = "on_demand"             # "always_on" keeps a pre-roll buffer and costs idle wakeups
+max_record_secs = 300
+
+[vad]
+threshold = 0.5
+pad_ms = 200
+once_silence_ms = 1200
+
+[output]
+method = "paste"              # "paste", "type", "clipboard", "none", "command"
+paste_keys = "cmd+v"          # Linux default: "shift+insert"
+restore_clipboard = true
+submit = "none"               # "enter", "ctrl+enter", "cmd+enter"
+trailing_space = true
+command = []                  # argv for method = "command"; text arrives on stdin
+
+[text]
+vocabulary = []               # e.g. ["Zig", "ggml", "Hyprland"]
+remove_fillers = false
+
+[[text.replace]]
+from = "new line"
+to = "\n"
+match = "word"                # "word", "exact", "fuzzy"
+
+[post_process]
+always = false
+steps = []                    # profile names, run in order, e.g. ["cleanup"]
+
+[post_process.profiles.cleanup]
+type = "llm"
+format = "openai"             # or "anthropic"
+base_url = "http://localhost:11434/v1"
+model = "<model name>"
+api_key_env = ""              # name of an environment variable holding the key
+api_key_command = []          # or a command that prints the key
+prompt = """Fix punctuation and obvious transcription errors. Reply with the corrected text only.
+
+{{text}}"""
+timeout_ms = 15000
+
+[feedback]
+sounds = true
+volume = 0.5
+sound_dir = ""
+
+[ui]
+menu_bar = true
+pill = true
+menu_languages = ["auto", "en"]
+
+[history]
+max_entries = 1000
+save_audio = false
+
+[log]
+level = "info"                # "debug" also logs transcript text
+```
+
+### 4.14 Failure handling
+
+| Failure | Detected by | Behavior |
+| --- | --- | --- |
+| Microphone permission denied | `AudioQueueStart` error | Error cue; pill and status show "Microphone access needed"; `doctor` explains the fix. |
+| Input device unplugged while recording | Device property listener, read error | Stop, transcribe what was captured, error cue. |
+| Model file missing | `stat` before spawn | Error cue; status `model_missing`; the menu offers the download. |
+| Download checksum mismatch | SHA-256 | Delete the partial file and report; nothing is renamed into place. |
+| Worker fails to spawn or load | Spawn error, `error` frame, or no `loaded` within 30 s | Job fails with error cue; next attempt after backoff. |
+| Worker crashes or hangs during a job | Socket EOF and SIGCHLD, or watchdog | Kill, respawn, retry the job once from the daemon's copy; if that fails too, error cue and an error in history. |
+| No speech | `no_speech` | Soft cue, nothing pasted, no history record. |
+| Accessibility missing at paste | `AXIsProcessTrusted` | Copy the text; pill shows "Copied, press ⌘V". |
+| Clipboard changed during paste | `changeCount` | Skip the restore. |
+| Target never reads the clipboard | 1 s provider timeout | Restore; history marks `injected: null` (unknown). |
+| Post-processing step fails | Exit status, timeout, HTTP status | Use the previous step's text; error cue; error in log and history. |
+| Invalid config on reload | Parse or validation error | Keep the previous config; error cue; log file and line. |
+| Second daemon started | `flock` fails | Exit 1 with "already running (pid N)". |
+| Stale socket | `ECONNREFUSED` while the lock is free | Remove the socket and continue. |
+| Portal request denied (Linux) | Portal response code | Try the next backend in the chain; `doctor` shows the chain. |
+
+### 4.15 Logging and diagnostics
+
+The log is `$XDG_STATE_HOME/handyz/daemon.log`, rotated at 1 MiB with two files kept, and the worker's stderr is merged in with an `[engine]` prefix. Each line has a timestamp, level, module, message and `key=value` fields. Transcript text appears only at `debug` level.
+
+`handyz doctor` prints a checklist:
+
+- Versions of handyz, transcribe.cpp and each protocol.
+- Paths in use, and config warnings.
+- On macOS, the Microphone, Accessibility and Input Monitoring status.
+- On Linux, the session type, the backends detected and the fallback chain for each.
+- Socket and lock state.
+- Model files and their checksums.
+- An engine smoke test: spawn, load, transcribe one second of silence, expect `no_speech`.
+
+## 5. Security and privacy
+
+- Audio stays on the machine. With a remote LLM step configured, only the transcript text is sent, to the configured endpoint.
+- Network access is limited to model downloads (HTTPS, pinned revision, SHA-256) and configured LLM endpoints. There is no telemetry and no update check.
+- The socket directory is 0700 and the socket 0600, and the daemon checks the peer UID. Any process running as the same user can start a recording; that is the same trust level as the user's shell, and the docs say so.
+- Post-processing and output commands run from an argv array without a shell. Their environment is the daemon's, minus the variables named by `api_key_env`.
+- API keys are read only from an environment variable or a command, and are redacted from logs, `config show` and history.
+- History, overrides, the portal token and logs are mode 0600.
+- The engine worker needs no OS permissions and makes no network connections. On Linux it can later be confined with seccomp or Landlock (after 1.0).
+- Clipboard writes carry the transient marker so clipboard managers skip them, and the clipboard snapshot exists in memory only during the paste.
+
+## 6. Repository layout
+
+```
+handyz/
+  build.zig                    build graph: daemon, engine, ui, tests, bench, bundle, dist
+  build.zig.zon                version, minimum_zig_version = "0.17.1", pinned dependencies
+  build/
+    ggml.zig                   ggml, ggml-cpu, ggml-metal sources, flags, Metal shader embedding
+    transcribe.zig             transcribe.cpp sources; generates the family registry
+    upstream_check.zig         compares our source lists with upstream CMake
+    macos_sdk.zig              xcrun SDK lookup; framework, include and library paths
+    bundle.zig                 .app assembly, Info.plist, codesign
+  src/
+    main.zig                   argv parsing, dispatch to cli or daemon
+    brand.zig                  name, bundle ID, directory and socket names (one place to rename)
+    errors.zig                 error codes shared by IPC, logs and doctor
+    cli/
+      client.zig               socket client, auto-start
+      commands.zig             one function per subcommand, output formatting
+      once.zig                 standalone record, transcribe, print
+    daemon/
+      daemon.zig               startup, wiring, signals, shutdown
+      loop.zig                 Loop interface; picks the platform implementation
+      session.zig              recorder state machine and job queue
+      trigger.zig              hold, toggle and hold-or-toggle logic (pure)
+      supervisor.zig           worker lifecycle, idle timer, watchdog, backoff
+      textproc.zig             replacements, fillers, trailing space
+      postprocess.zig          step runner for command and llm steps
+      history.zig              JSONL append, compaction, queries
+      feedback.zig             cue synthesis and playback, status events
+      ipc_server.zig           listener, connections, dispatch, subscriptions
+    engine/                    compiled into handyz-engine only
+      main.zig                 fd setup, reader and compute threads
+      worker.zig               message handling, transcribe.cpp calls
+      c.zig                    hand-written externs for transcribe.h and transcribe/vad.h
+      abi_test.zig             struct size and alignment checks
+    proto/
+      engine.zig               frame encoding shared by daemon and engine
+      ipc.zig                  JSON request, reply and event types
+    config/
+      schema.zig               Config struct with defaults
+      load.zig                 TOML parsing, layering, validation, value sources
+      migrate.zig              config_version upgrades
+    models/
+      catalog.zon              curated model list
+      catalog.zig              lookup and paths
+      pull.zig                 download, resume, SHA-256, rename
+    llm/
+      client.zig               `handyz _llm`: openai and anthropic formats over std.http
+    audio/
+      capture.zig              interface and file backend
+      ring.zig                 SPSC ring
+      wav.zig                  WAV read and write
+    inject/
+      inject.zig               interface, paste sequence, method selection
+    hotkey/
+      hotkey.zig               interface, chord grammar and validation
+    platform/
+      macos/
+        loop.zig               CFRunLoop implementation
+        audio.zig              AudioQueue capture and cue playback
+        hotkey_carbon.zig
+        hotkey_eventtap.zig
+        inject.zig             pasteboard snapshot and restore, CGEventPost, unicode typing
+        permissions.zig        Accessibility, Input Monitoring, microphone checks
+        ui/
+          ui.h                 C API
+          ui.m                 status item, menu, pill, alerts, login item
+      linux/
+        loop.zig               poll, timerfd, eventfd
+        dl.zig                 dlopen table for optional libraries
+        session.zig            X11 and Wayland detection, backend selection
+        audio_pulse.zig        pa_simple capture and playback
+        x11.zig                XGrabKey, XTest, selections
+        wayland.zig            registry, data-control, virtual-keyboard
+        ei.zig                 libei sender for portal sessions
+        uinput.zig             opt-in fallback
+        service.zig            systemd user unit and XDG autostart
+        dbus/
+          conn.zig             connection, EXTERNAL auth, message framing
+          wire.zig             marshalling for the signatures we use
+          sni.zig              StatusNotifierItem and dbusmenu
+          portal.zig           GlobalShortcuts, RemoteDesktop, Clipboard
+          notify.zig           org.freedesktop.Notifications
+  tests/
+    fixtures/                  short CC0 WAV clips and expected transcripts
+    fake_engine.zig            protocol-conformant fake worker (can crash, hang, delay)
+    e2e.zig                    daemon, fake engine, file audio, output to stdout
+    platform/                  scripted parts of the platform checklists
+  bench/
+    footprint.zig              samples phys_footprint or PSS and wakeups of a running daemon
+    latency.zig                IPC round trip, start to mic, release to inject
+    uimeasure/uimeasure.m      UI skeleton from docs/benchmarks.md
+    budgets.json               thresholds checked in CI
+  packaging/
+    macos/                     Info.plist, handyz.entitlements, engine.entitlements
+    linux/                     handyz.service, handyz.desktop
+    homebrew/handyz.rb         cask template for the tap
+  contrib/                     waybar, sketchybar, tmux, sway, Hyprland, skhd snippets
+  docs/
+    benchmarks.md
+  flake.nix
+  LICENSE                      MIT
+  THIRD-PARTY-LICENSES.md      transcribe.cpp, ggml, miniz, zig-toml, and any code ported from Handy
+  ROADMAP.md
+```
+
+Conventions:
+
+- A generic module (`audio/capture.zig`, `inject/inject.zig`, `hotkey/hotkey.zig`, `daemon/loop.zig`) declares the interface and picks the implementation at compile time with `switch (builtin.os.tag)`. Linux backends that depend on the session are a tagged union chosen at runtime.
+- Each module defines its own error set. User-facing errors map to stable codes in `src/errors.zig`.
+- Long-lived state uses the daemon's general-purpose allocator (`std.heap.DebugAllocator` with leak checks in tests). Each job gets an arena that is freed when the job finishes, so idle heap holds only config, catalog and connection state.
+
+## 7. Build
+
+### 7.1 Steps and options
+
+```
+zig build                    handyz and handyz-engine (and the UI layer on macOS)
+zig build test               unit and integration tests; no models needed
+zig build test-engine        golden transcription tests; downloads models to the cache
+zig build bench              footprint and latency report as JSON
+zig build check-upstream     fails if transcribe.cpp or ggml source lists changed
+zig build app                macOS: zig-out/handyz.app
+zig build dist               release archives
+
+-Dui=true|false              macOS UI layer; false builds a headless daemon
+-Dfamilies=whisper,silero_vad
+                             transcribe.cpp families compiled into the engine
+-Dmetal=true|false           macOS only, default true
+-Dsign-identity="..."        codesign identity for `app` and `dist`
+-Dmacos-sdk=/path            overrides the xcrun lookup
+```
+
+### 7.2 Toolchain and targets
+
+- Zig 0.17.1 is pinned in `.minimum_zig_version`, in CI, and in `mise.toml`. A Zig upgrade is its own pull request.
+- Targets: `aarch64-macos.15.0`, `x86_64-linux-gnu.2.31`, `aarch64-linux-gnu.2.31`.
+- Once the target names a minimum macOS version, Zig stops detecting the SDK and fails with `unable to find system framework`. `build/macos_sdk.zig` runs `xcrun --sdk macosx --show-sdk-path` and adds the framework, include and library paths itself, the same approach jackielii/skhd.zig uses. Xcode is known to work; Command Line Tools alone is not yet verified.
+- macOS artifacts are built on macOS runners, because Apple's SDK license limits its use to Apple hardware.
+
+### 7.3 Engine build
+
+transcribe.cpp is fetched by tag with a content hash in `build.zig.zon`. Its vendored ggml is used as is: it is pinned to ggml commit `2ca3266` with six downstream patches already applied (see `ggml/UPSTREAM` in transcribe.cpp).
+
+`build/ggml.zig` and `build/transcribe.zig` compile:
+
+- ggml core in C and C++: `ggml.c`, `ggml-alloc.c`, `ggml-quants.c`, `ggml-backend.cpp`, `ggml-backend-reg.cpp`, `ggml-threading.cpp`, `gguf.cpp`.
+- ggml-cpu, including the `arch/arm` or `arch/x86` sources and llamafile's `sgemm.cpp` (tinyBLAS), which transcribe.cpp always enables.
+- ggml-metal on macOS. A build step concatenates `ggml-metal.metal` with the headers it includes, as `GGML_METAL_EMBED_LIBRARY` does in CMake, and exposes the source through a generated assembly file that uses `.incbin` with the symbol names ggml expects.
+- transcribe.cpp (C++17): `src/*.cpp`, the shared encoders the enabled families need (`conformer/`, `causal_lm/`, and so on), `src/arch/<family>/` for each enabled family, and `third_party/miniz`.
+- Defines `GGML_USE_CPU`, `GGML_USE_METAL`, `GGML_USE_LLAMAFILE`, `GGML_VERSION` and `GGML_COMMIT`, plus transcribe.cpp's version macros. C and C++ sources are built with `-fno-sanitize=undefined`, because ggml trips UBSan in Debug builds.
+
+`src/transcribe-arch.cpp` lists every family in one static array and has no build-time selection. `build/transcribe.zig` generates a replacement that lists only the families in `-Dfamilies`. We will propose a `TRANSCRIBE_FAMILIES` CMake option upstream; if it lands, the generator goes away.
+
+`zig build check-upstream` parses transcribe.cpp's `src/CMakeLists.txt` and ggml's CMake source lists, and fails if a file was added or removed that our build files don't account for. CI runs it on every dependency bump, and a weekly job compares engine output from our build with output from an upstream CMake build.
+
+On x86_64 Linux, ggml picks SIMD instructions at compile time, so `dist` builds two engines: an `x86_64_v2` baseline and an `x86_64_v3` build (AVX2, FMA, F16C). The supervisor checks CPUID at spawn and runs the best one; Handy had crashes on CPUs without AVX2 (#537). aarch64 Linux uses a single `armv8-a` baseline until benchmarks justify a tuned build.
+
+Vulkan is not built before 1.0.
+
+### 7.4 Platform libraries
+
+- macOS daemon: CoreFoundation, AudioToolbox, CoreAudio, Carbon (HIToolbox), ApplicationServices. The UI layer adds AppKit, CoreGraphics, ServiceManagement and UserNotifications. `-Dui=false` drops the UI layer and AppKit.
+- macOS engine: Foundation, Metal, MetalKit (as ggml-metal requires), Accelerate.
+- Linux: only glibc is linked at load time. `libpulse-simple`, `libX11`, `libXtst`, `libwayland-client`, `libxkbcommon` and `libei` are loaded with `dlopen` when a backend needs them. A missing library disables only that backend, and `doctor` reports it. D-Bus uses our own client.
+
+## 8. Packaging and distribution
+
+### 8.1 macOS
+
+```
+handyz.app/Contents/
+  Info.plist            CFBundleIdentifier from brand.zig, LSUIElement = true,
+                        LSMinimumSystemVersion = 15.0, NSMicrophoneUsageDescription
+  MacOS/handyz          daemon and CLI; hardened runtime; com.apple.security.device.audio-input
+  MacOS/handyz-engine   worker; hardened runtime; no entitlements
+  Resources/AppIcon.icns
+```
+
+- Signing goes inside out: `handyz-engine`, then `handyz`, then the bundle. Each step uses `codesign --options runtime --timestamp` with the Developer ID Application certificate. Then `xcrun notarytool submit --wait` and `xcrun stapler staple`. Every release uses the same certificate and bundle ID, which keeps TCC grants across updates.
+- Install: a Homebrew cask in our own tap, with `binary "#{appdir}/handyz.app/Contents/MacOS/handyz"` putting the CLI on the PATH, plus a notarized zip on the release page. Homebrew 5 deprecated unsigned casks and disables casks that fail Gatekeeper from September 2026, so the cask is published only from v0.3, once signing works.
+- Launch at login: the menu item calls `SMAppService.mainApp` register or unregister. The app is the daemon, so no separate LaunchAgent plist is needed.
+- Updates: `brew upgrade` replaces the bundle at the same path with the same bundle ID and signature. The release checklist installs version N, grants the permissions, upgrades to N+1, then checks that `AXIsProcessTrusted()` is true and that the microphone is still authorized without a prompt.
+- Development: sign dev builds with a self-signed code-signing certificate from Keychain Access (`-Dsign-identity="handyz dev"`), so grants survive rebuilds. Zig's default ad-hoc signature changes with every build, which resets the grants.
+
+### 8.2 Linux
+
+```
+handyz-<version>-<arch>-linux.tar.gz
+  bin/handyz
+  libexec/handyz/handyz-engine          x86_64 also has handyz-engine-v3
+  share/systemd/user/handyz.service
+  share/applications/handyz.desktop
+  share/doc/handyz/LICENSE, THIRD-PARTY-LICENSES.md
+```
+
+- The binaries need glibc 2.31 or newer and nothing else at load time ([7.4](#74-platform-libraries)).
+- `handyz service install` writes a systemd user unit (`ExecStart=<path>/handyz daemon`, `Restart=on-failure`), or an XDG autostart entry on systems without systemd.
+- `flake.nix` exposes `packages.<system>.default`, built with Zig 0.17.1, and a dev shell. The wrapper sets the library path so the `dlopen` libraries resolve from the Nix store.
+
+## 9. Performance budgets
+
+Measurement method:
+
+- Memory on macOS is `phys_footprint` from `task_info(TASK_VM_INFO)`, the same number the `footprint` tool shows. On Linux it is `Pss` from `/proc/<pid>/smaps_rollup`.
+- Memory-mapped model weights are clean file-backed pages and are not counted in `phys_footprint`. The engine benchmark reports mapped bytes separately so the total isn't understated.
+- Idle wakeups on macOS come from `top -l 2 -s 60 -pid <pid> -stats pid,idlew`; on Linux, from the change in `voluntary_ctxt_switches` in `/proc/<pid>/status` over 60 s.
+- Footprints are sampled after a 60 s settle. Latency benchmarks use the `file:` audio backend and `output.method = "none"`.
+
+| Metric | Initial target | First measured | Enforced from |
+| --- | --- | --- | --- |
+| Daemon idle footprint, macOS UI build | ≤ 18 MB | v0.3 | v0.5 |
+| Daemon idle footprint, headless (macOS and Linux) | ≤ 8 MB | v0.2 | v0.5 |
+| Daemon idle wakeups from our code | 0 per minute | v0.2 | v0.5 |
+| Daemon binary, ReleaseSmall, stripped, macOS arm64 | ≤ 3 MB | v0.2 | v0.5 |
+| Engine binary, default families | Baseline from v0.1; growth over 256 KiB fails | v0.1 | v0.5 |
+| `handyz status` round trip | ≤ 5 ms mean | v0.2 | v0.5 (Linux CI) |
+| Hotkey press to mic capturing | ≤ 150 ms | v0.2 | Checked manually |
+| Release to text injected, warm worker, 5 s clip, default model, M1 | ≤ 500 ms | v0.2 | v0.5 (macOS CI) |
+| Extra latency with no worker running (model in page cache) | ≤ 300 ms | v0.2 | v0.5 |
+| Engine footprint while loaded, excluding mapped weights | Tracked only | v0.1 | n/a |
+
+The targets are estimates from the UI skeleton measurement. Each milestone that first measures a metric replaces its target with the measured baseline plus a margin, and records the result in `docs/benchmarks.md`.
+
+CI follows fx's approach. `bench/budgets.json` holds the thresholds; `bench.yml` builds ReleaseSmall, runs `zig build bench -- --ci`, and fails on a breach. The binary size job compares head with base and fails the daemon on growth over 32 KiB (warning at 16 KiB, fx's thresholds), with a ceiling per target. Changing a ceiling takes its own pull request, and the `ci:size-growth` label overrides a single failure. As fx did, a new budget starts as a warning and becomes a failure in a one-line change once it is stable on the runners.
+
+## 10. Testing
+
+Unit tests run with `zig build test` on both platforms and need no models:
+
+- `trigger`: table-driven over every mode and key sequence, with a fake clock.
+- `session`: every state and event pair, iterated at comptime, is either defined or explicitly rejected.
+- `supervisor`: fake process and fake clock for backoff, watchdog, idle unload and the CPU fallback.
+- `proto/engine`: frame round trips, plus fuzzing with `zig build test --fuzz`.
+- `proto/ipc`: golden JSON.
+- `config`: defaults, layering, the override drop rule, migrations, unknown keys.
+- `textproc`: replacements, including fuzzy matching.
+- `ring`: a concurrent producer and consumer stress test.
+- Chord parsing and validation, including the macOS 15 Option-only rule.
+- D-Bus marshalling against golden bytes captured with `dbus-monitor`.
+- History compaction.
+- The catalog: every entry has a SHA-256, a license and a URL with a pinned revision.
+
+Integration tests run on both platforms without models. `tests/e2e.zig` starts the daemon with `tests/fake_engine.zig` (which returns text derived from its input and can crash, hang or delay on command), the `file:` audio backend and `output.method = "none"`. It drives the daemon over the real socket: start, stop, cancel, queued jobs, crash retry, the hang watchdog, idle unload and reload.
+
+Engine golden tests (`zig build test-engine`, with models cached in CI) run each clip in `tests/fixtures/` through `handyz-engine` for every enabled family and require normalized WER under a per-clip threshold. A silence clip must return `no_speech`, and a non-English clip with `task = "translate"` on Whisper must return English.
+
+`abi_test.zig` checks struct layout against transcribe.cpp ([4.4](#44-engine-worker-and-protocol)).
+
+Platform checks are a per-release checklist, with scripted parts in `tests/platform/`:
+
+- macOS: first-run permission flow; grants surviving an in-place update; the pill never taking focus (type in TextEdit while clicking the pill); paste and restore with a clipboard manager running; hotkeys while Secure Event Input is on; `fn` on an Apple keyboard.
+- Linux in CI: X11 under Xvfb, where a test client reports the text it receives through XTest and the clipboard; and sway with `WLR_BACKENDS=headless`, covering data-control and virtual-keyboard.
+- Linux by hand each release: GNOME and KDE on Wayland, using the VM images listed in `tests/platform/README.md`.
+
+## 11. Versioning
+
+The scheme follows Zig's: semantic versioning with `0.MINOR.PATCH` before 1.0.
+
+- The version is set in `build.zig.zon` (`.version`), next to the pinned `.minimum_zig_version`.
+- Tags are `vMAJOR.MINOR.PATCH`. Pre-releases use `-rc.N`, for example `v0.3.0-rc.1`.
+- A minor bump is a milestone below. Before 1.0, a minor release may change the CLI, the IPC protocol or the config format, with notes in the release.
+- A patch bump contains fixes only.
+
+Wire and file formats have their own integer versions: IPC `proto` (sent in `hello`), the engine protocol, `config_version`, and the history record's `v`. At 1.0, IPC proto 1, config version 1 and history v1 are frozen and follow semver after that. The engine protocol is never public, because the daemon and the engine ship together.
+
+## 12. Milestones
+
+```
+v0.1 hear ─► v0.2 daemon ─► v0.3 app ─► v0.4 hotkeys ─► v0.5 budgets ─┬─► v0.6 models ─► v0.7 post ─────┐
+                                                                      └─► v0.8 linux ──► v0.9 portals ──┴─► v1.0
+```
+
+After v0.5, the two branches are independent and can proceed in parallel.
+
+### v0.1.0 "hear" (macOS, CLI only)
+
+- `build.zig` compiles transcribe.cpp and ggml with the CPU and Metal backends and the `whisper` and `silero_vad` families, plus `check-upstream`.
+- `handyz-engine` with the engine protocol, `c.zig` and the ABI test.
+- `handyz once` and `handyz transcribe` with AudioQueue capture.
+- Catalog entries for `whisper-base.en`, `whisper-small` and `silero-vad-v6.2`, and `handyz model pull` with SHA-256 checks.
+- `bench/` measures engine binary size, loaded engine footprint excluding mapped weights, spawn-to-loaded time with a warm page cache, a cold page cache and the first-ever Metal shader compile, and latency for the fixture clips.
+
+Exit criteria: fixture clips pass their WER thresholds on Metal and CPU; AudioQueue's 16 kHz conversion matches a reference resampler on WER; all numbers are recorded in `docs/benchmarks.md`.
+
+### v0.2.0 "daemon" (macOS, headless)
+
+- Loop, session, trigger and supervisor, including idle unload, watchdog, backoff and the CPU fallback.
+- IPC server and CLI client.
+- Config with overrides, reload and validation.
+- Paste with read detection and restore, plus the `type`, `clipboard`, `none` and `command` methods.
+- Text replacements, history, sounds, `status --follow`, `doctor`, logging.
+- The benchmark harness, with CI budgets in warning mode.
+
+Exit criteria: usable all day through a skhd or Hammerspoon binding to `handyz start` and `handyz stop`; idle footprint and wakeups measured; the crash and hang tests pass with the fake engine; Carbon hotkeys checked for whether they work without `NSApplication` (this decides what the headless build offers).
+
+### v0.3.0 "app"
+
+- `ui.m`: status item, menu with overrides, pill, permission alerts, the login item.
+- The `.app` bundle, signing, notarization, and the cask in our tap.
+- CLI auto-start through LaunchServices.
+
+Exit criteria: permissions survive an in-place update; the pill never takes focus; the UI build's idle footprint is measured against the 18 MB target; a text or drawn template icon is measured against the skeleton's SF Symbol figure.
+
+### v0.4.0 "hotkeys"
+
+- Carbon backend with the default chord, hold-or-toggle, the post-processing chord, and Escape while recording.
+- Event-tap backend for modifier-only keys (`fn`, `right_option`), with the Input Monitoring flow.
+- Chord grammar and validation.
+
+Exit criteria: hold-to-talk works in common apps and while Secure Event Input is on elsewhere; the Input Monitoring flow is documented; no active event tap exists anywhere in the code.
+
+### v0.5.0 "budgets"
+
+- Every budget in [section 9](#9-performance-budgets) set from measured baselines and switched from warning to failure.
+- `zig build bench -- --markdown` regenerates the tables in `docs/benchmarks.md`.
+
+Exit criteria: a pull request that regresses any budget fails CI.
+
+### v0.6.0 "models"
+
+- `parakeet` and `moonshine` families compiled into the engine; catalog entries from [4.5](#45-models).
+- `model list`, `use`, `rm` and `verify`, resumable downloads, and model switching and downloading from the menu.
+- Vocabulary passed to the engine, language selection, translate, fuzzy replacements, filler removal.
+- The default model chosen by measured WER on the fixtures, latency and loaded footprint, on the reference machine and the smallest Apple silicon Mac available.
+
+Exit criteria: switching models from the menu works without restarting the daemon; the default is chosen and the numbers behind it are recorded.
+
+### v0.7.0 "post"
+
+- Post-processing pipeline with `command` and `llm` steps, profiles, the post chord and `--post`.
+- `handyz _llm` with the `openai` and `anthropic` formats, key lookup through `api_key_env` and `api_key_command`, timeouts and fallback.
+
+Exit criteria: tested against a local Ollama server and one hosted provider; a failing or timed-out step never loses text.
+
+### v0.8.0 "linux"
+
+- Linux loop, PulseAudio capture and playback.
+- X11 backends (hotkey, XTest, selections), wlroots backends (data-control, virtual-keyboard), the opt-in uinput fallback.
+- D-Bus client, SNI tray, notifications; the `x11` and `none` hotkey backends.
+- CPU engine builds for x86_64 (v2 and v3) and aarch64; the tarball, the flake and the systemd unit.
+
+Exit criteria: X11 and sway/Hyprland pass the platform checklist; CI runs the Xvfb and headless sway tests; budgets cover Linux.
+
+### v0.9.0 "portals"
+
+- GlobalShortcuts portal (GNOME 48 or later, KDE).
+- RemoteDesktop portal with libei, the Clipboard portal on GNOME, data-control on KDE, and restore tokens.
+- The `evdev` hotkey backend.
+
+Exit criteria: GNOME and KDE on Wayland pass the checklist, including hold-to-talk or the documented toggle fallback.
+
+### v1.0.0 "stable"
+
+- IPC proto 1, config version 1 and history v1 frozen.
+- README, a man page generated from the command table, and a config reference generated from `schema.zig`.
+- A documented Zig upgrade policy.
+
+### After 1.0, not scheduled
+
+- Windows: WASAPI capture, SendInput, a Win32 tray.
+- Vulkan on Linux.
+- Live partial text with streaming families (Moonshine Streaming, Nemotron streaming) through `transcribe_stream_*`.
+- A layer-shell pill on KDE and wlroots.
+- seccomp or Landlock confinement for the engine.
+- CPU-only Intel Mac builds.
+- Per-app post-processing profiles keyed on the frontmost app.
+
+## 13. Risks and open questions
+
+| Risk | Effect | Mitigation, and when it is resolved |
+| --- | --- | --- |
+| transcribe.cpp is young (0.6; the 0.2 release changed the API) | Upgrades break bindings or the build | Pin the tag; ABI test; `check-upstream`; upgrades only in dedicated pull requests. |
+| Our `build.zig` drifts from upstream CMake | Missing sources or wrong flags | `check-upstream` on every bump; weekly comparison with an upstream CMake build. |
+| Metal shader embedding in `build.zig` | Metal fails to initialize | Exit criterion for v0.1. The CPU backend still works in the meantime. |
+| First-ever Metal shader compile takes seconds | Slow first dictation after install | Measured in v0.1. If it matters, warm up once at first daemon start. |
+| Worker spawn and load latency | Slower first dictation after an idle unload | Overlaps with speech; measured in v0.1 and v0.2; `engine.idle_secs` and `engine.preload` let users trade memory for latency. |
+| Carbon hotkeys without `NSApplication` | Headless macOS build without the default hotkey | Checked in v0.2; the fallback is the event tap or CLI binds. |
+| macOS 15 rejects Option-only Carbon chords (reported fixed in 15.2, still intermittent) | User chords fail to register | Validation requires Ctrl or Cmd for Carbon; other chords go to the event tap. |
+| The Globe key's emoji picker can't be suppressed by a listen-only tap | `fn` users see the picker | Document the System Settings change. |
+| GNOME has no data-control protocol | Paste on GNOME | Clipboard portal (checked in v0.9), libei typing, then uinput. |
+| GlobalShortcuts `Deactivated` may not mean key release | No hold-to-talk on GNOME or KDE | Checked in v0.9; toggle fallback. |
+| SNI on GNOME needs an extension | No tray on stock GNOME | Status stream and notifications; documented. |
+| xdg-desktop-portal-wlr has no keyboard RemoteDesktop or EIS | n/a on wlroots | wlroots already uses virtual-keyboard. |
+| Homebrew cask policy requires signing and notarization | No unsigned cask | Cask from v0.3 only. |
+| Apple SDK license | No cross-compiling macOS from Linux | Build on macOS runners. |
+| Zig churn: 0.18 will change std and the build system again | Upgrade cost | Pin; one upgrade per pull request; budget the time. |
+| Zig 0.17 supports macOS 15 or later only | Sonoma users excluded | Accepted. |
+| Models hosted under huggingface.co/handy-computer | URLs or revisions could move | Pinned revisions and SHA-256; `model.paths` and direct `.gguf` paths. |
+| x86 CPUs without AVX2 (Handy #537) | SIGILL | `x86_64_v2` baseline engine. |
+| Model licenses (Parakeet is CC-BY-4.0, which requires attribution) | Compliance | License in the catalog, printed on pull and in `model list`, listed in the credits. |
+
+## 14. Name
+
+`handyz` is a working name. Handy's README says: "Handy is open-source software, but the Handy name, logo, icon, and brand assets are not open-source. Unofficial forks, rewrites, and redistributions must use their own branding and must not imply endorsement or affiliation."
+
+The project gets its own name, bundle ID and icon before the repository goes public or any tag is published. Binary names, the bundle ID, directory names and the socket path all come from `src/brand.zig` and `build.zig.zon`, so the rename touches those two files plus the docs.
+
+## 15. Credits
+
+handyz exists because of [Handy](https://github.com/cjpais/Handy) by CJ Pais and its contributors (MIT). Handy defined the workflow, showed that local dictation can be fast and accurate, and worked through most of the hard problems first. Parts of this design taken from Handy:
+
+- Press a key, speak, get pasted text, with audio that never leaves the machine.
+- Hold-or-toggle activation with a 300 ms threshold.
+- Inference in a supervised child process with crash recovery and a CPU fallback (PR #2208).
+- Waiting for proof that the target app read the clipboard before restoring it, Handy's Reliable Paste (issue #502).
+- Carbon hotkeys for when Secure Event Input silences event taps (#1578).
+- Shift+Insert as the Linux paste default, and setting PRIMARY as well.
+- The model unload timeout and its five-minute default.
+- Passing custom words to the engine's vocabulary API (PR #2284), and fuzzy word replacement.
+- The transcription hook, which pipes text through a user command before pasting.
+- Handy's troubleshooting docs and issue tracker, which document the Wayland, macOS permission and overlay focus problems this design plans for.
+
+Code ported from Handy keeps its MIT copyright notice in the file header and is listed in `THIRD-PARTY-LICENSES.md`. handyz is an independent project and is not affiliated with or endorsed by Handy.
+
+Other projects this depends on or learned from:
+
+- [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp) (MIT), the inference engine, and the GGUF conversions at [huggingface.co/handy-computer](https://huggingface.co/handy-computer), each checked for WER against its reference implementation.
+- [ggml](https://github.com/ggml-org/ggml) by Georgi Gerganov and contributors (MIT).
+- Model authors: [Whisper](https://github.com/openai/whisper) by OpenAI (MIT), [Parakeet](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) by NVIDIA (CC-BY-4.0), [Moonshine](https://github.com/moonshine-ai/moonshine) by Moonshine AI (MIT for the models in our catalog), and [Silero VAD](https://github.com/snakers4/silero-vad) by the Silero team (MIT).
+- [fx](https://github.com/vercel-labs/fx) by Vercel Labs (Apache-2.0), for the practice of publishing performance budgets and enforcing them in CI.
+- [zig-toml](https://github.com/sam701/zig-toml) by sam701 (MIT).
+- [Zig](https://ziglang.org) and its contributors.
+
+## Sources
+
+- Handy: https://github.com/cjpais/Handy (v0.10.3; `src-tauri/src`, `catalog/catalog.json`, README brand notice)
+- transcribe.cpp: https://github.com/handy-computer/transcribe.cpp (v0.6.0; `include/transcribe.h`, `include/transcribe/vad.h`, `src/transcribe-arch.cpp`, `ggml/UPSTREAM`)
+- Handy-hosted models: https://huggingface.co/handy-computer
+- fx budgets: https://github.com/vercel-labs/fx (`.github/workflows/bench.yml`, `binary-size.yml`, `scripts/binary-size-ceilings.json`)
+- Zig releases: https://ziglang.org/download/index.json; supported macOS range in `lib/std/Target.zig` of Zig 0.17.1
+- macOS 15 Carbon hotkey restriction: https://developer.apple.com/forums/thread/763878
+- TCC responsible process for command-line tools: Apple Developer Forums threads 701094 and 731504
+- Event tap and Accessibility revocation hang: Apple Developer Forums thread 844416
+- Wayland protocol support tables: https://wayland.app
+- XDG portals: https://flatpak.github.io/xdg-desktop-portal/docs/
+- macOS SDK paths with explicit deployment targets in Zig: https://github.com/jackielii/skhd.zig
+- Homebrew 5.0.0 cask signing policy: https://brew.sh/blog/5.0.0
+- Pasteboard markers: http://nspasteboard.org
