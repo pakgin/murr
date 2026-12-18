@@ -1,4 +1,4 @@
-//! The transcription worker that handyz starts (ROADMAP.md section 4.4).
+//! The transcription worker that murr starts (ROADMAP.md section 4.4).
 //! A stub until v0.1 adds the engine protocol and transcribe.cpp.
 
 const std = @import("std");

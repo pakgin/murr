@@ -1,6 +1,6 @@
 # RULES.md
 
-Every change to handyz keeps these rules. They win over `AGENTS.md` and `ROADMAP.md`. Cite the IDs in plans, reviews, commits, and pull requests. When a check enforces a rule, the check is named in parentheses; a check that a later milestone adds is marked with that milestone.
+Every change to murr keeps these rules. They win over `AGENTS.md` and `ROADMAP.md`. Cite the IDs in plans, reviews, commits, and pull requests. When a check enforces a rule, the check is named in parentheses; a check that a later milestone adds is marked with that milestone.
 
 ## 0. This file
 
@@ -11,7 +11,7 @@ Every change to handyz keeps these rules. They win over `AGENTS.md` and `ROADMAP
 
 - **R1.1** Each module in the ownership map in `AGENTS.md` owns its state. Other code uses only that module's public entry file.
 - **R1.2** `src/main.zig` parses arguments and dispatches. `src/daemon/daemon.zig` only wires modules, signals, and shutdown. Feature state lives in the module that owns it.
-- **R1.3** The daemon never links inference code. Only `src/engine/` calls transcribe.cpp, and only the `handyz-engine` executable links transcribe.cpp, ggml, or a C++ runtime. (`zig build check-boundaries`, v0.1)
+- **R1.3** The daemon never links inference code. Only `src/engine/` calls transcribe.cpp, and only the `murr-engine` executable links transcribe.cpp, ggml, or a C++ runtime. (`zig build check-boundaries`, v0.1)
 - **R1.4** The daemon and the worker talk only through `src/proto/engine.zig`. Clients and the daemon talk only through `src/proto/ipc.zig`. The CLI, the menu, the pill, and the status stream reach each action through the same IPC command handler.
 - **R1.5** OS APIs are called only under `src/platform/<os>/`, behind an interface declared in a generic module. Objective-C lives only in `src/platform/macos/ui/`.
 - **R1.6** Decisions about state transitions, activation timing, retries, backoff, and timeouts live in pure code: no I/O, no clock reads, no allocation. Such code takes `now` and its inputs and returns a decision, as `src/daemon/trigger.zig` does.
@@ -29,8 +29,8 @@ Every change to handyz keeps these rules. They win over `AGENTS.md` and `ROADMAP
 
 ## 3. Failure and data
 
-- **R3.1** Bad input never crashes or hangs handyz. Handle every error path. A crash is never silent. A new `catch {}` or `catch unreachable` says why in a comment. Never use `unreachable` or an unchecked index on outside data.
-- **R3.2** Every decoder of outside bytes has a fuzz target: IPC lines, engine frames, config and overrides TOML, history lines, WAV files, D-Bus messages, portal replies, the X11 and Wayland events handyz parses, and HTTP responses.
+- **R3.1** Bad input never crashes or hangs murr. Handle every error path. A crash is never silent. A new `catch {}` or `catch unreachable` says why in a comment. Never use `unreachable` or an unchecked index on outside data.
+- **R3.2** Every decoder of outside bytes has a fuzz target: IPC lines, engine frames, config and overrides TOML, history lines, WAV files, D-Bus messages, portal replies, the X11 and Wayland events murr parses, and HTTP responses.
 - **R3.3** Never lose a transcript. When paste, post-processing, or an LLM call fails, the text still reaches the clipboard or history, and the user is told.
 - **R3.4** Never lose the user's clipboard. Restore the snapshot after a paste unless another program wrote to the clipboard during it.
 - **R3.5** Retry only work that is safe to repeat, and cap every retry. Never inject text again when the first injection's outcome is unknown.
@@ -57,7 +57,7 @@ Every change to handyz keeps these rules. They win over `AGENTS.md` and `ROADMAP
 - **R5.2** Results go to stdout, diagnostics to stderr. Text and `--json` output come from one value. Within a protocol version, JSON fields are only added. A usage error exits 2. Nothing waits on a prompt when stdin is not a terminal.
 - **R5.3** The IPC `proto`, the engine protocol, `config_version`, and the history record's `v` are integers. An incompatible change bumps the number.
 - **R5.4** Configuration is read only through `src/config/`. No other module reads environment variables or config files.
-- **R5.5** handyz never writes `config.toml`. Settings changed from the menu or `handyz config set` go to `overrides.toml`.
+- **R5.5** murr never writes `config.toml`. Settings changed from the menu or `murr config set` go to `overrides.toml`.
 
 ## 6. Size and scope
 
@@ -73,7 +73,7 @@ Every change to handyz keeps these rules. They win over `AGENTS.md` and `ROADMAP
 
 - **R7.1** A bug fix lands with a test that fails before the fix. A feature lands with its tests.
 - **R7.2** `zig build test` uses no network, no real model, no microphone, no display server, and no credentials. It uses the fake engine and the `file:` audio backend. Tests wait on an event, never on a sleep.
-- **R7.3** Never skip, delete, or loosen a test to make it pass. A flaky test is a bug in handyz.
+- **R7.3** Never skip, delete, or loosen a test to make it pass. A flaky test is a bug in murr.
 - **R7.4** Code with a platform branch is tested on each platform it builds for.
 - **R7.5** Every state machine has a test covering each state and event pair, and a change to its transitions updates that test.
 - **R7.6** Work is ready only when Declaring work ready in `AGENTS.md` holds.
@@ -83,5 +83,5 @@ Every change to handyz keeps these rules. They win over `AGENTS.md` and `ROADMAP
 - **R8.1** Read the whole diff and know what any agent did before you commit, open, or merge. Never merge blindly.
 - **R8.2** One change does one thing, as small as it can be.
 - **R8.3** A structural change (a new module, process, or protocol message, or a moved boundary) updates `ROADMAP.md` in the same change and shows the architecture before and after as a Mermaid diagram in the pull request.
-- **R8.4** Revert a change that made handyz worse or broke something that worked.
-- **R8.5** Credit what handyz uses. Code ported from Handy or any other project keeps its license notice and is listed in `THIRD-PARTY-LICENSES.md`. handyz never uses Handy's name, logo, icon, or brand assets, and never implies that Handy endorses it.
+- **R8.4** Revert a change that made murr worse or broke something that worked.
+- **R8.5** Credit what murr uses. Code ported from Handy or any other project keeps its license notice and is listed in `THIRD-PARTY-LICENSES.md`. murr never uses Handy's name, logo, icon, or brand assets, and never implies that Handy endorses it.
