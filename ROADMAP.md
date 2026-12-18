@@ -768,7 +768,7 @@ handyz/
     linux/                     handyz.service, handyz.desktop
     homebrew/handyz.rb         cask template for the tap
   contrib/                     waybar, sketchybar, tmux, sway, Hyprland, skhd snippets
-  .github/workflows/           ci.yml: format, build and test on macOS and Linux; bench.yml from v0.5
+  .github/workflows/           ci.yml: format, build and test on macOS and Linux for each pull request; bench.yml from v0.5
   docs/
     benchmarks.md
   flake.nix
