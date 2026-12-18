@@ -30,16 +30,22 @@ const usage_text =
 
 pub fn main(init: std.process.Init) !u8 {
     const argv = try init.minimal.args.toSlice(init.arena.allocator());
+    return @backingInt(try runFiles(init.io, commandArgs(argv), .stdout(), .stderr()));
+}
 
+/// Writes both streams at the descriptor's offset. A positional writer starts at
+/// offset 0 and overwrites what a redirected file already holds: macOS `pwrite`
+/// ignores `O_APPEND`, and a descriptor shared with another process moves.
+fn runFiles(io: Io, args: []const [:0]const u8, stdout_file: Io.File, stderr_file: Io.File) !ExitCode {
     var stdout_buffer: [1024]u8 = undefined;
-    var stdout: Io.File.Writer = .init(.stdout(), init.io, &stdout_buffer);
+    var stdout: Io.File.Writer = .initStreaming(stdout_file, io, &stdout_buffer);
     var stderr_buffer: [1024]u8 = undefined;
-    var stderr: Io.File.Writer = .init(.stderr(), init.io, &stderr_buffer);
+    var stderr: Io.File.Writer = .initStreaming(stderr_file, io, &stderr_buffer);
 
-    const code = try run(commandArgs(argv), &stdout.interface, &stderr.interface);
+    const code = try run(args, &stdout.interface, &stderr.interface);
     try stdout.interface.flush();
     try stderr.interface.flush();
-    return @backingInt(code);
+    return code;
 }
 
 /// Drops the program name. A process can be started with an empty argv.
@@ -98,4 +104,23 @@ test "cli argv without a program name has no command" {
     try std.testing.expectEqual(0, commandArgs(&.{}).len);
     try std.testing.expectEqual(0, commandArgs(&.{brand.name}).len);
     try std.testing.expectEqualStrings("version", commandArgs(&.{ brand.name, "version" })[0]);
+}
+
+test "cli output lands after what a redirected file already holds" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // One file for both streams, as `>> file 2>&1` gives. Text already written moves its offset.
+    const file = try tmp.dir.createFile(io, "out.txt", .{ .read = true });
+    defer file.close(io);
+    try file.writeStreamingAll(io, "earlier line\n");
+
+    try std.testing.expectEqual(.ok, try runFiles(io, &.{"version"}, file, file));
+    try std.testing.expectEqual(.usage, try runFiles(io, &.{"bogus"}, file, file));
+
+    const expected = "earlier line\n" ++
+        brand.name ++ " " ++ build_options.version ++ "\n" ++
+        brand.name ++ ": unknown command 'bogus'\n\n" ++ usage_text;
+    var buffer: [expected.len + 1]u8 = undefined;
+    try std.testing.expectEqualStrings(expected, buffer[0..try file.readPositionalAll(io, &buffer, 0)]);
 }
