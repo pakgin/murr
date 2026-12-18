@@ -23,11 +23,11 @@ Before implementing a change, ask whether it keeps the dictation loop fast and r
 
 ## Status
 
-The repository holds the design only. No milestone has started, so the commands and paths in this file describe the target layout in `ROADMAP.md`. When something doesn't exist yet, create it where `ROADMAP.md` puts it instead of inventing another layout. Don't document a command in `README.md` before it exists. Update this table in the change that moves a milestone.
+The repository holds the design and a build skeleton: `zig build` produces stub `handyz` and `handyz-engine` executables, and `handyz version` is the only command. Most commands and paths in this file describe the target layout in `ROADMAP.md`. When something doesn't exist yet, create it where `ROADMAP.md` puts it instead of inventing another layout. Don't document a command in `README.md` before it exists. Update this table in the change that moves a milestone.
 
 | Milestone | Scope | Status |
 | --- | --- | --- |
-| v0.1 hear | `build.zig` for transcribe.cpp and ggml, `handyz-engine`, `handyz once`, `handyz transcribe`, `model pull`, engine benchmarks | not started |
+| v0.1 hear | `build.zig` for transcribe.cpp and ggml, `handyz-engine`, `handyz once`, `handyz transcribe`, `model pull`, engine benchmarks | in progress: build skeleton |
 | v0.2 daemon | Loop, session, trigger, supervisor, IPC and CLI, config, paste, history, cues, `status --follow`, `doctor` | not started |
 | v0.3 app | Menu bar item, pill, signed and notarized `.app`, Homebrew cask | not started |
 | v0.4 hotkeys | Carbon and event-tap backends | not started |
@@ -81,7 +81,7 @@ Run commands from the repository root with Zig 0.17.1, which `build.zig.zon` and
 | Engine source lists against upstream (R6.7) | `zig build check-upstream` |
 | Daemon has no inference code (R1.3) | `zig build check-boundaries` |
 | Benchmarks | `zig build bench` (daemon numbers from v0.2) |
-| Format check | `zig fmt --check build.zig build src tests bench` |
+| Format check (skips hidden directories such as `.zig-cache`) | `zig fmt --check .` |
 | macOS app bundle | `zig build app -Dsign-identity="handyz dev"` (v0.3) |
 | Transcribe a file | `./zig-out/bin/handyz transcribe tests/fixtures/<clip>.wav` |
 | Run the daemon in the foreground | `./zig-out/bin/handyz daemon --foreground` (v0.2) |

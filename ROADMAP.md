@@ -507,6 +507,7 @@ handyz transcribe <file.wav> [--model id]       standalone: transcribe a file, p
 handyz model list | pull <id>[:quant] | use <id> | rm <id> | verify
 handyz config show | edit | path | set <key> <value>
 handyz reload | doctor | version
+handyz -h | --help
 handyz daemon [--foreground]
 handyz service install | uninstall              login item (macOS) or systemd user unit (Linux)
 
@@ -773,6 +774,7 @@ handyz/
   mise.toml                    pins Zig 0.17.1 for local development
   LICENSE                      MIT
   THIRD-PARTY-LICENSES.md      transcribe.cpp, ggml, miniz, zig-toml, and any code ported from Handy
+  README.md                    what exists today and how to build it
   ROADMAP.md                   this design
   RULES.md                     rules every change keeps; they take precedence over AGENTS.md and this file
   AGENTS.md                    working guide for contributors and coding agents

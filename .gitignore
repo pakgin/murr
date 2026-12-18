@@ -1,0 +1,4 @@
+.zig-cache/
+zig-out/
+.claude/worktrees/
+.claude/settings.local.json
