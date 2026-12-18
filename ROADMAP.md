@@ -770,9 +770,13 @@ handyz/
   docs/
     benchmarks.md
   flake.nix
+  mise.toml                    pins Zig 0.17.1 for local development
   LICENSE                      MIT
   THIRD-PARTY-LICENSES.md      transcribe.cpp, ggml, miniz, zig-toml, and any code ported from Handy
-  ROADMAP.md
+  ROADMAP.md                   this design
+  RULES.md                     rules every change keeps; they take precedence over AGENTS.md and this file
+  AGENTS.md                    working guide for contributors and coding agents
+  CLAUDE.md                    imports RULES.md and AGENTS.md for Claude Code
 ```
 
 Conventions:
@@ -791,9 +795,11 @@ zig build test               unit and integration tests; no models needed
 zig build test-engine        golden transcription tests; downloads models to the cache
 zig build bench              footprint and latency report as JSON
 zig build check-upstream     fails if transcribe.cpp or ggml source lists changed
+zig build check-boundaries   fails if the daemon reaches engine code or links inference symbols
 zig build app                macOS: zig-out/handyz.app
 zig build dist               release archives
 
+-Dtest-filter='name'         run only tests whose name matches
 -Dui=true|false              macOS UI layer; false builds a headless daemon
 -Dfamilies=whisper,silero_vad
                              transcribe.cpp families compiled into the engine
@@ -801,6 +807,8 @@ zig build dist               release archives
 -Dsign-identity="..."        codesign identity for `app` and `dist`
 -Dmacos-sdk=/path            overrides the xcrun lookup
 ```
+
+`zig build check-boundaries` enforces the process split ([RULES.md](RULES.md) R1.3). It fails if any file reachable from the daemon's root module imports `src/engine/`, or if the symbol table of the built `handyz` executable contains `ggml_` or `transcribe_` symbols or a C++ runtime.
 
 ### 7.2 Toolchain and targets
 
