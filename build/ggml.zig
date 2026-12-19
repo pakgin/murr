@@ -74,6 +74,37 @@ const metal_kernels = [_][]const u8{
     "pool",        "misc",
 };
 
+/// Every ggml/src file that this build compiles for some target and option.
+/// build/upstream_check.zig compares the list with ggml's CMake.
+pub const upstream_compiled: []const []const u8 = blk: {
+    var files: []const []const u8 = &.{};
+    for ([_]Group{ base, registry, cpu, cpu_arm, cpu_x86, metal }) |group| files = files ++ group.c ++ group.cpp ++ group.objc;
+    for (metal_kernels) |kernel| files = files ++ .{"ggml-metal/kernels/" ++ kernel ++ ".metal"};
+    break :blk files;
+};
+
+/// The ggml/src files ggml's CMake lists that this build never compiles.
+pub const upstream_skipped: []const []const u8 = &.{
+    // CPU architectures murr doesn't target, with SpacemiT's RISC-V kernels.
+    "ggml-cpu/arch/powerpc/quants.c",
+    "ggml-cpu/arch/loongarch/quants.c",
+    "ggml-cpu/arch/riscv/quants.c",
+    "ggml-cpu/arch/riscv/repack.cpp",
+    "ggml-cpu/spacemit/ime.cpp",
+    "ggml-cpu/spacemit/spine_mem_pool.cpp",
+    "ggml-cpu/spacemit/repack.cpp",
+    "ggml-cpu/spacemit/ime_env.cpp",
+    "ggml-cpu/spacemit/rvv_kernels.cpp",
+    "ggml-cpu/spacemit/ime1_kernels.cpp",
+    "ggml-cpu/spacemit/ime2_kernels.cpp",
+    "ggml-cpu/arch/s390/quants.c",
+    "ggml-cpu/arch/s390/repack.cpp",
+    "ggml-cpu/arch/wasm/quants.c",
+    // KleidiAI, which GGML_CPU_KLEIDIAI leaves off by default.
+    "ggml-cpu/kleidiai/kleidiai.cpp",
+    "ggml-cpu/kleidiai/kernels.cpp",
+};
+
 /// Returns the static library. `ggml_dir` is the `ggml/` directory of the
 /// transcribe.cpp package.
 pub fn library(
