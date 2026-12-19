@@ -2,6 +2,7 @@ const std = @import("std");
 const zon = @import("build.zig.zon");
 const brand = @import("src/brand.zig");
 const ggml = @import("build/ggml.zig");
+const macos_sdk = @import("build/macos_sdk.zig");
 const transcribe = @import("build/transcribe.zig");
 
 pub fn build(b: *std.Build) void {
@@ -9,10 +10,16 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const test_filters = b.option([]const []const u8, "test-filter", "Run only tests whose name matches") orelse &.{};
     const families = b.option([]const u8, "families", "transcribe.cpp families compiled into the engine, comma-separated") orelse transcribe.default_families;
+    const macos_sdk_path = b.option([]const u8, "macos-sdk", "macOS SDK directory (default: what xcrun --sdk macosx --show-sdk-path prints)");
+    // transcribe.cpp's CMake turns Metal on for Apple silicon.
+    const metal = b.option(bool, "metal", "Run the engine on Apple GPUs with Metal (default: on for Apple silicon)") orelse
+        (target.result.os.tag == .macos and target.result.cpu.arch == .aarch64);
 
-    const options = b.addOptions();
-    options.addOption([]const u8, "version", zon.version);
-    const build_options = options.createModule();
+    const daemon_options = b.addOptions();
+    daemon_options.addOption([]const u8, "version", zon.version);
+    const engine_options = b.addOptions();
+    engine_options.addOption([]const u8, "version", zon.version);
+    engine_options.addOption(bool, "metal", metal);
     const brand_module = b.createModule(.{ .root_source_file = b.path("src/brand.zig") });
 
     const daemon = b.addExecutable(.{
@@ -23,7 +30,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .imports = &.{
                 .{ .name = "brand", .module = brand_module },
-                .{ .name = "build_options", .module = build_options },
+                .{ .name = "build_options", .module = daemon_options.createModule() },
             },
         }),
     });
@@ -35,14 +42,20 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .imports = &.{
                 .{ .name = "brand", .module = brand_module },
-                .{ .name = "build_options", .module = build_options },
+                .{ .name = "build_options", .module = engine_options.createModule() },
             },
         }),
     });
     // Only the engine links transcribe.cpp and ggml (R1.3).
     const transcribe_cpp = b.dependency("transcribe_cpp", .{});
-    engine.root_module.linkLibrary(transcribe.library(b, transcribe_cpp, target, optimize, families));
-    engine.root_module.linkLibrary(ggml.library(b, transcribe_cpp.path("ggml"), target, optimize));
+    const engine_libraries = [_]*std.Build.Step.Compile{
+        transcribe.library(b, transcribe_cpp, target, optimize, families, metal),
+        ggml.library(b, transcribe_cpp.path("ggml"), target, optimize, metal),
+    };
+    for (engine_libraries) |library| engine.root_module.linkLibrary(library);
+    if (macos_sdk.find(b, target, macos_sdk_path)) |sdk| {
+        for (engine_libraries ++ .{engine}) |compile| macos_sdk.use(b, compile, sdk);
+    }
     b.installArtifact(daemon);
     b.installArtifact(engine);
 
@@ -52,7 +65,7 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&b.addRunArtifact(tests).step);
     }
     // The build helpers run on the host whatever -Dtarget says.
-    for ([_][]const u8{ "build/transcribe.zig", "build/family_registry.zig" }) |path| {
+    for ([_][]const u8{ "build/transcribe.zig", "build/family_registry.zig", "build/metal_embed.zig" }) |path| {
         const tests = b.addTest(.{
             .root_module = b.createModule(.{ .root_source_file = b.path(path), .target = b.graph.host }),
             .filters = test_filters,

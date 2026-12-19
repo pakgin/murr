@@ -23,11 +23,11 @@ Before implementing a change, ask whether it keeps the dictation loop fast and r
 
 ## Status
 
-The repository holds the design and a build skeleton: `zig build` produces stub `murr` and `murr-engine` executables, `murr-engine` links transcribe.cpp and ggml's CPU backend, and `murr version` is the only command. Most commands and paths in this file describe the target layout in `ROADMAP.md`. When something doesn't exist yet, create it where `ROADMAP.md` puts it instead of inventing another layout. Don't document a command in `README.md` before it exists. Update this table in the change that moves a milestone.
+The repository holds the design and a build skeleton: `zig build` produces stub `murr` and `murr-engine` executables, `murr-engine` links transcribe.cpp and ggml's CPU and Metal backends, and `murr version` is the only command. Most commands and paths in this file describe the target layout in `ROADMAP.md`. When something doesn't exist yet, create it where `ROADMAP.md` puts it instead of inventing another layout. Don't document a command in `README.md` before it exists. Update this table in the change that moves a milestone.
 
 | Milestone | Scope | Status |
 | --- | --- | --- |
-| v0.1 hear | `build.zig` for transcribe.cpp and ggml, `murr-engine`, `murr once`, `murr transcribe`, `model pull`, engine benchmarks | in progress: transcribe.cpp CPU build |
+| v0.1 hear | `build.zig` for transcribe.cpp and ggml, `murr-engine`, `murr once`, `murr transcribe`, `model pull`, engine benchmarks | in progress: transcribe.cpp builds with CPU and Metal |
 | v0.2 daemon | Loop, session, trigger, supervisor, IPC and CLI, config, paste, history, cues, `status --follow`, `doctor` | not started |
 | v0.3 app | Menu bar item, pill, signed and notarized `.app`, Homebrew cask | not started |
 | v0.4 hotkeys | Carbon and event-tap backends | not started |

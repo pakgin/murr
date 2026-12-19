@@ -65,6 +65,12 @@ jobs:
       - name: Build
         run: zig build
 
+      # Zig finds the SDK itself for the native target, so only an explicit
+      # target exercises build/macos_sdk.zig.
+      - name: Build for the macOS release target
+        if: runner.os == 'macOS'
+        run: zig build -Dtarget=aarch64-macos.15.0
+
       - name: Test
         run: zig build test --summary all
 
