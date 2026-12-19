@@ -53,15 +53,29 @@ What this means for the design:
 
 ## Stub binaries with transcribe.cpp
 
-Measured 2026-12-18 on an Apple M5 with 32 GB, macOS 27.2.1, Zig 0.17.1, `zig build -Doptimize=ReleaseSmall`, from `ls -l`. `murr-engine` links transcribe.cpp v0.6.0 and ggml's CPU backend, and only reports their versions and one ABI size.
+Measured 2026-12-18 on an Apple M5 with 32 GB, macOS 27.2.1, Zig 0.17.1, `zig build -Doptimize=ReleaseSmall`, from `ls -l`. `murr-engine` links transcribe.cpp v0.6.0 and ggml's CPU backend, and on macOS also its Metal backend unless `-Dmetal=false`. It only reports their versions, its devices and one ABI size.
 
 | Target | `murr` | `murr-engine`, default families (whisper, silero_vad) | `murr-engine`, all 25 families |
 | --- | --- | --- | --- |
-| aarch64-macos (native) | 166,296 B | 1,093,720 B | 1,093,992 B |
-| x86_64-linux-gnu.2.31 | 149,600 B | 1,875,144 B | 3,497,664 B |
-| aarch64-linux-gnu.2.31 | 145,832 B | 1,860,664 B | 3,312,400 B |
+| aarch64-macos (native) | 166,296 B | 7,150,360 B | 7,150,632 B |
+| aarch64-macos (native), `-Dmetal=false` | 166,296 B | 1,094,456 B | 1,094,744 B |
+| x86_64-linux-gnu.2.31 | 149,600 B | 1,875,256 B | 3,497,776 B |
+| aarch64-linux-gnu.2.31 | 145,832 B | 1,860,744 B | 3,312,480 B |
+
+Metal adds 6,055,904 bytes, of which 5,740,129 are the embedded kernel sources in the `__ggml_metallib` section. A build for `-Dtarget=aarch64-macos.15.0` is the same size as the native one.
 
 These are not the engine's real size. The stub never calls the model loader, so on macOS the linker drops every family: all 25 families add 272 bytes. The Linux link keeps more of them. The engine's size with a loaded model is measured once the worker calls the loader.
+
+## Metal kernel compile
+
+Measured the same day on the same machine. When the engine registers the Metal device, ggml compiles the 37 embedded kernel libraries in parallel and logs how long that took.
+
+| Run | Kernel compile | Engine start to exit |
+| --- | --- | --- |
+| First run of a new engine build | 4.45 to 4.96 s | 5.46 s |
+| Every later run | 13 to 17 ms | 0.05 s |
+
+The first-run range covers four builds: Debug for the native target, and ReleaseSmall for the native target and for `aarch64-macos.15.0` with Xcode's SDK and with Command Line Tools' SDK. The start-to-exit times are the native ReleaseSmall build's. macOS caches compiled shaders per binary: a copy of a binary that has already run hits the cache under another path or name, and a rebuilt binary misses it.
 
 ## To be measured
 

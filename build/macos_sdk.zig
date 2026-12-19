@@ -30,12 +30,15 @@ pub fn find(b: *std.Build, target: std.Build.ResolvedTarget, override: ?[]const 
 
 /// Lets `compile` find the SDK's frameworks, or fails it when there is no SDK.
 /// The SDK's headers come after Zig's own libc headers, and supply those that
-/// framework headers include and Zig doesn't ship, such as `libDER/`.
+/// framework headers include and Zig doesn't ship, such as `libDER/`. Its
+/// libraries resolve the frameworks' own dependencies, such as Foundation's
+/// `/usr/lib/libobjc.A.dylib`.
 pub fn use(b: *std.Build, compile: *std.Build.Step.Compile, sdk: Sdk) void {
     switch (sdk) {
         .path => |path| {
             compile.root_module.addSystemFrameworkPath(.{ .cwd_relative = b.pathJoin(&.{ path, "System/Library/Frameworks" }) });
             compile.root_module.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ path, "usr/include" }) });
+            compile.root_module.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ path, "usr/lib" }) });
         },
         .missing => |fail| compile.step.dependOn(fail),
     }

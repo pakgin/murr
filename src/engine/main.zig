@@ -24,7 +24,12 @@ fn reportStub(io: Io, stderr_file: Io.File) !void {
     try out.print(stub_message, .{ brand.engine_name, build_options.version });
     try out.print("ggml {s} ({s}), devices:", .{ std.mem.span(c.ggml_version()), std.mem.span(c.ggml_commit()) });
     for (0..c.ggml_backend_dev_count()) |index| {
-        try out.print("{s} {s}", .{ if (index == 0) "" else ",", deviceName(index) });
+        const device = c.ggml_backend_dev_get(index);
+        try out.print("{s} {s} ({s})", .{
+            if (index == 0) "" else ",",
+            std.mem.span(c.ggml_backend_dev_name(device)),
+            std.mem.span(c.ggml_backend_dev_description(device)),
+        });
     }
     try out.print("\ntranscribe {s} ({s}), model load params: {d} bytes\n", .{
         std.mem.span(c.transcribe_version()),
@@ -65,6 +70,26 @@ test "engine links ggml with the CPU backend registered" {
 test "engine ggml on Apple silicon is built without i8mm, which would turn tinyBLAS off" {
     if (builtin.cpu.arch != .aarch64 or !builtin.os.tag.isDarwin()) return error.SkipZigTest;
     try std.testing.expectEqual(0, c.ggml_cpu_has_matmul_int8());
+}
+
+/// `GGML_METAL_NAME` in ggml/src/ggml-metal/ggml-metal.cpp.
+const metal_reg_name = "MTL";
+
+test "engine registers the Metal backend exactly when built with -Dmetal" {
+    try std.testing.expectEqual(build_options.metal, c.ggml_backend_reg_by_name(metal_reg_name) != null);
+}
+
+test "engine starts a Metal backend on every Metal device, from the embedded kernels" {
+    if (!build_options.metal) return error.SkipZigTest;
+    // Registering the device compiles the kernels, and starting a backend
+    // compiles them again if that failed, or returns null.
+    const reg = c.ggml_backend_reg_by_name(metal_reg_name) orelse return error.NoMetalBackend;
+    const count = c.ggml_backend_reg_dev_count(reg);
+    try std.testing.expect(count > 0);
+    for (0..count) |index| {
+        const backend = c.ggml_backend_dev_init(c.ggml_backend_reg_dev_get(reg, index), null) orelse return error.MetalBackendFailed;
+        c.ggml_backend_free(backend);
+    }
 }
 
 test "engine links transcribe.cpp, whose ABI query sizes only the structs it knows" {

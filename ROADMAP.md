@@ -675,11 +675,12 @@ murr/
   build.zig                    build graph: daemon, engine, ui, tests, bench, bundle, dist
   build.zig.zon                version, minimum_zig_version = "0.17.1", pinned dependencies
   build/
-    ggml.zig                   ggml, ggml-cpu, ggml-metal sources, flags, Metal shader embedding
+    ggml.zig                   ggml, ggml-cpu, ggml-metal sources and flags; runs metal_embed.zig
     transcribe.zig             transcribe.cpp sources and families; runs family_registry.zig
     family_registry.zig        rewrites transcribe-arch.cpp's registry to the -Dfamilies list
+    metal_embed.zig            embeds ggml-metal's kernel sources in an assembly file
     upstream_check.zig         compares our source lists with upstream CMake
-    macos_sdk.zig              xcrun SDK lookup; framework and header paths
+    macos_sdk.zig              xcrun SDK lookup; framework, include and library paths
     bundle.zig                 .app assembly, Info.plist, codesign
   src/
     main.zig                   argv parsing, dispatch to cli or daemon
@@ -806,7 +807,7 @@ zig build dist               release archives
 -Dui=true|false              macOS UI layer; false builds a headless daemon
 -Dfamilies=whisper,silero_vad
                              transcribe.cpp families compiled into the engine
--Dmetal=true|false           macOS only, default true
+-Dmetal=true|false           Metal backend; macOS only, default true on Apple silicon
 -Dsign-identity="..."        codesign identity for `app` and `dist`
 -Dmacos-sdk=/path            overrides the xcrun lookup
 ```
@@ -817,7 +818,8 @@ zig build dist               release archives
 
 - Zig 0.17.1 is pinned in `.minimum_zig_version`, in CI, and in `mise.toml`. A Zig upgrade is its own pull request.
 - Targets: `aarch64-macos.15.0`, `x86_64-linux-gnu.2.31`, `aarch64-linux-gnu.2.31`.
-- Zig detects the SDK only for the native target. Once `-Dtarget` names macOS, with or without a version, linking a framework fails with `unable to find system framework`. `build/macos_sdk.zig` runs `xcrun --sdk macosx --show-sdk-path` for every macOS target, native included, and adds the SDK's framework directory and its `usr/include`, which comes after Zig's own libc headers. This is the same approach jackielii/skhd.zig uses. `-Dmacos-sdk` overrides the lookup. Xcode is known to work; Command Line Tools alone is not yet verified.
+- Zig detects the SDK only for the native target. Once `-Dtarget` names macOS, with or without a version, linking a framework fails with `unable to find system framework`. `build/macos_sdk.zig` runs `xcrun --sdk macosx --show-sdk-path` for every macOS target, native included. It adds the SDK's framework directory, its `usr/include` after Zig's own libc headers, and its `usr/lib`, which resolves the frameworks' own dependencies such as Foundation's libobjc. This is the same approach jackielii/skhd.zig uses. `-Dmacos-sdk` overrides the lookup.
+- Command Line Tools alone is enough. Its SDK builds an engine that runs on Metal, because ggml compiles the embedded kernels at run time with the OS's Metal compiler and the build never needs Xcode's `metal` tool.
 - macOS artifacts are built on macOS runners, because Apple's SDK license limits its use to Apple hardware.
 
 ### 7.3 Engine build
@@ -828,9 +830,9 @@ transcribe.cpp is fetched by tag with a content hash in `build.zig.zon`, and Zig
 
 - ggml core in C and C++, as CMake's `ggml-base` and `ggml` targets list it: `ggml.c`, `ggml.cpp`, `ggml-alloc.c`, `ggml-backend.cpp`, `ggml-backend-meta.cpp`, `ggml-opt.cpp`, `ggml-threading.cpp`, `ggml-quants.c`, `gguf.cpp`, and the backend registry in `ggml-backend-dl.cpp` and `ggml-backend-reg.cpp`.
 - ggml-cpu, including the `arch/arm` or `arch/x86` sources, the `amx/` and `tiled/` kernels, and llamafile's `sgemm.cpp` (tinyBLAS), which transcribe.cpp always enables.
-- ggml-metal on macOS. A build step concatenates `ggml-metal.metal` with the headers it includes, as `GGML_METAL_EMBED_LIBRARY` does in CMake, and exposes the source through a generated assembly file that uses `.incbin` with the symbol names ggml expects.
+- ggml-metal with `-Dmetal`, which defaults to true on Apple silicon as transcribe.cpp's `TRANSCRIBE_METAL` does. `build/metal_embed.zig` does what `GGML_METAL_EMBED_LIBRARY` does in CMake. For each of the 37 kernel sources in `ggml-metal/kernels/`, it prepends the headers the source includes, drops their includes, and inlines `ggml-common.h` and `ggml-metal-impl.h`. The 37 results, 5.6 MB in all, go into one generated assembly file between the `ggml_metallib_<kernel>_start` and `_end` symbols that ggml reads. They are `.ascii` data rather than CMake's `.incbin`, so the assembler needs no path to a generated file. ggml compiles them on the GPU when the engine registers the Metal device.
 - transcribe.cpp: `src/*.cpp`, the shared encoders the listed families include (`conformer/`, `causal_lm/`, `sanm/`, `granite_conformer/`), `src/arch/<family>/` for each family in `-Dfamilies`, and `third_party/miniz`. Families call one another's code: the model loader reads legacy `.bin` files through whisper and silero_vad, so every list holds both; parakeet and sortformer call each other, and smart_turn calls whisper. A list that leaves out a family it needs fails the build with the name to add, so `-Dfamilies` is exactly what the engine holds.
-- Each source group gets its CMake target's definitions: `GGML_USE_CPU` and `GGML_USE_METAL` on the registry, `GGML_USE_LLAMAFILE` and `GGML_USE_CPU_REPACK` on ggml-cpu, and `GGML_SCHED_MAX_COPIES=4`, `_XOPEN_SOURCE=600`, and `_GNU_SOURCE` on Linux or `_DARWIN_C_SOURCE` on macOS everywhere. On macOS, ggml-cpu also gets `GGML_USE_ACCELERATE`, `ACCELERATE_NEW_LAPACK` and `ACCELERATE_LAPACK_ILP64`, and links Accelerate. `ggml-version.h`, generated from ggml's own `ggml-version.h.in`, supplies `GGML_VERSION` and `GGML_COMMIT`. transcribe.cpp gets the four `MINIZ_NO_*` trims, `-w` on `miniz.c`, `-ffp-contract=off` on nemotron3_diar's `stream.cpp`, and `TRANSCRIBE_COMMIT`, the commit its tag points to, where CMake would stamp "unknown" for a source archive; its version is in `include/transcribe.h`. On macOS it also gets `TRANSCRIBE_HAS_BLAS` and the Accelerate framework, because its mel frontend uses Accelerate on every Apple build. C is compiled as C11 with GNU extensions and C++ as C++17 without them, as transcribe.cpp's top-level CMake sets for every target, ggml's included. C and C++ sources are built without sanitizers (`sanitize_c = .off`), because ggml trips UBSan in Debug builds.
+- Each source group gets its CMake target's definitions: `GGML_USE_CPU` and `GGML_USE_METAL` on the registry, `GGML_USE_LLAMAFILE` and `GGML_USE_CPU_REPACK` on ggml-cpu, `GGML_METAL_EMBED_LIBRARY` on ggml-metal, and `GGML_SCHED_MAX_COPIES=4`, `_XOPEN_SOURCE=600`, and `_GNU_SOURCE` on Linux or `_DARWIN_C_SOURCE` on macOS everywhere. On macOS, ggml-cpu also gets `GGML_USE_ACCELERATE`, `ACCELERATE_NEW_LAPACK` and `ACCELERATE_LAPACK_ILP64`, and links Accelerate. `ggml-version.h`, generated from ggml's own `ggml-version.h.in`, supplies `GGML_VERSION` and `GGML_COMMIT`. transcribe.cpp gets the four `MINIZ_NO_*` trims, `-w` on `miniz.c`, `-ffp-contract=off` on nemotron3_diar's `stream.cpp`, and `TRANSCRIBE_COMMIT`, the commit its tag points to, where CMake would stamp "unknown" for a source archive; its version is in `include/transcribe.h`. On macOS it also gets `TRANSCRIBE_HAS_BLAS` and the Accelerate framework, because its mel frontend uses Accelerate on every Apple build, and with Metal it gets `TRANSCRIBE_HAS_METAL`, which lets its loader ask the GPU for simdgroup matrix multiply. C and ggml-metal's Objective-C are compiled as C11 with GNU extensions and C++ as C++17 without them, as transcribe.cpp's top-level CMake sets for every target, ggml's included. C and C++ sources are built without sanitizers (`sanitize_c = .off`), because ggml trips UBSan in Debug builds.
 - On Apple silicon, ggml is always compiled for the baseline CPU (the M1), whatever `-Dcpu` says. transcribe.cpp's CMake turns `GGML_NATIVE` off there for the same reason: native tuning on an M2 or newer enables i8mm, ggml then compiles tinyBLAS out, and CPU inference runs 1.2 to 2.1 times slower.
 
 `src/transcribe-arch.cpp` lists every family in one static array and has no build-time selection. `build/family_registry.zig`, which `build/transcribe.zig` builds and runs as a build step, rewrites that array to list only the families in `-Dfamilies`. The other families' extern declarations stay: a declaration nothing uses links nothing. We will propose a `TRANSCRIBE_FAMILIES` CMake option upstream; if it lands, the generator goes away.
@@ -844,7 +846,7 @@ Vulkan is not built before 1.0.
 ### 7.4 Platform libraries
 
 - macOS daemon: CoreFoundation, AudioToolbox, CoreAudio, Carbon (HIToolbox), ApplicationServices. The UI layer adds AppKit, CoreGraphics, ServiceManagement and UserNotifications. `-Dui=false` drops the UI layer and AppKit.
-- macOS engine: Foundation, Metal, MetalKit (as ggml-metal requires), Accelerate.
+- macOS engine: Accelerate, and with Metal also Foundation and Metal. ggml's CMake links MetalKit too, but no ggml source uses it, so the engine leaves it out.
 - Linux: only glibc is linked at load time. `libpulse-simple`, `libX11`, `libXtst`, `libwayland-client`, `libxkbcommon` and `libei` are loaded with `dlopen` when a backend needs them. A missing library disables only that backend, and `doctor` reports it. D-Bus uses our own client.
 
 ## 8. Packaging and distribution
@@ -1055,8 +1057,8 @@ Exit criteria: GNOME and KDE on Wayland pass the checklist, including hold-to-ta
 | --- | --- | --- |
 | transcribe.cpp is young (0.6; the 0.2 release changed the API) | Upgrades break bindings or the build | Pin the tag; ABI test; `check-upstream`; upgrades only in dedicated pull requests. |
 | Our `build.zig` drifts from upstream CMake | Missing sources or wrong flags | `check-upstream` on every bump; weekly comparison with an upstream CMake build. |
-| Metal shader embedding in `build.zig` | Metal fails to initialize | Exit criterion for v0.1. The CPU backend still works in the meantime. |
-| First-ever Metal shader compile takes seconds | Slow first dictation after install | Measured in v0.1. If it matters, warm up once at first daemon start. |
+| Metal shader embedding in `build.zig` | Metal fails to initialize | Resolved in v0.1. The embedded kernels match CMake's byte for byte, and `zig build test` starts a Metal backend from them. |
+| First-ever Metal shader compile takes seconds | Slow first dictation after install | Measured in v0.1: 4.5 to 5 s on an M5 the first time an engine build runs, then about 15 ms, because macOS caches compiled shaders per binary. Every new engine build pays it once. If it matters, warm up once at first daemon start. |
 | Worker spawn and load latency | Slower first dictation after an idle unload | Overlaps with speech; measured in v0.1 and v0.2; `engine.idle_secs` and `engine.preload` let users trade memory for latency. |
 | Carbon hotkeys without `NSApplication` | Headless macOS build without the default hotkey | Checked in v0.2; the fallback is the event tap or CLI binds. |
 | macOS 15 rejects Option-only Carbon chords (reported fixed in 15.2, still intermittent) | User chords fail to register | Validation requires Ctrl or Cmd for Carbon; other chords go to the event tap. |

@@ -7,11 +7,23 @@ pub const BackendDevice = opaque {};
 pub extern fn ggml_version() [*:0]const u8;
 pub extern fn ggml_commit() [*:0]const u8;
 
-/// ggml/include/ggml-backend.h. `ggml_backend_dev_get` asserts that the index
-/// is below the count, and device names are owned by ggml.
+/// `struct ggml_backend_reg` and `struct ggml_backend` in ggml/include/ggml-backend.h.
+pub const BackendReg = opaque {};
+pub const Backend = opaque {};
+
+/// ggml/include/ggml-backend.h. `ggml_backend_dev_get` and `ggml_backend_reg_dev_get`
+/// assert that the index is below the count, and names and descriptions are
+/// owned by ggml.
 pub extern fn ggml_backend_dev_count() usize;
 pub extern fn ggml_backend_dev_get(index: usize) *BackendDevice;
 pub extern fn ggml_backend_dev_name(device: *BackendDevice) [*:0]const u8;
+pub extern fn ggml_backend_dev_description(device: *BackendDevice) [*:0]const u8;
+pub extern fn ggml_backend_reg_by_name(name: [*:0]const u8) ?*BackendReg;
+pub extern fn ggml_backend_reg_dev_count(reg: *BackendReg) usize;
+pub extern fn ggml_backend_reg_dev_get(reg: *BackendReg, index: usize) *BackendDevice;
+/// Null when the device can't start a backend. `params` may be null.
+pub extern fn ggml_backend_dev_init(device: *BackendDevice, params: ?[*:0]const u8) ?*Backend;
+pub extern fn ggml_backend_free(backend: *Backend) void;
 
 /// ggml/include/ggml-cpu.h: 1 when ggml-cpu was compiled with i8mm.
 pub extern fn ggml_cpu_has_matmul_int8() c_int;

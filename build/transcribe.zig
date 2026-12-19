@@ -1,6 +1,6 @@
 //! transcribe.cpp compiled as its CMake build compiles the `transcribe` target
 //! in src/CMakeLists.txt (ROADMAP.md section 7.3), with only the model families
-//! named in `-Dfamilies`. Metal arrives with the macOS SDK lookup.
+//! named in `-Dfamilies`.
 
 const std = @import("std");
 const ggml = @import("ggml.zig");
@@ -169,6 +169,7 @@ pub fn library(
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
     families_option: []const u8,
+    with_metal: bool,
 ) *std.Build.Step.Compile {
     const module = b.createModule(.{
         .target = target,
@@ -202,6 +203,9 @@ pub fn library(
         module.addCMacro("TRANSCRIBE_HAS_BLAS", "1");
         module.linkFramework("Accelerate", .{});
     }
+    // Lets the loader ask a Metal backend whether its GPU has simdgroup matrix
+    // multiply, and keep ggml-metal's overlapped command buffer commits.
+    if (with_metal) module.addCMacro("TRANSCRIBE_HAS_METAL", "1");
 
     const src = package.path("src");
     ggml.addGroup(b, module, src, .{ .cpp = core_files });

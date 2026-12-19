@@ -1,7 +1,8 @@
 //! ggml from transcribe.cpp's vendored copy, compiled as transcribe.cpp's CMake
-//! build compiles it for the CPU backend (ROADMAP.md section 7.3): the
-//! `ggml-base`, `ggml` and `ggml-cpu` targets in one static library, with
-//! llamafile's tinyBLAS on, OpenMP off, and Accelerate on macOS.
+//! build compiles it (ROADMAP.md section 7.3): the `ggml-base`, `ggml`,
+//! `ggml-cpu` and, with `-Dmetal`, `ggml-metal` targets in one static library,
+//! with llamafile's tinyBLAS on, OpenMP off, Accelerate on macOS, and the Metal
+//! kernels embedded.
 
 const std = @import("std");
 
@@ -14,6 +15,7 @@ const commit = "2ca3266";
 pub const Group = struct {
     c: []const []const u8 = &.{},
     cpp: []const []const u8 = &.{},
+    objc: []const []const u8 = &.{},
     flags: []const []const u8 = &.{},
 };
 
@@ -23,11 +25,11 @@ const base: Group = .{
     .cpp = &.{ "ggml.cpp", "ggml-backend.cpp", "ggml-backend-meta.cpp", "ggml-opt.cpp", "ggml-threading.cpp", "gguf.cpp" },
 };
 
-/// `ggml`, the backend registry. `GGML_USE_CPU` registers the compiled-in CPU backend.
-const registry: Group = .{
-    .cpp = &.{ "ggml-backend-dl.cpp", "ggml-backend-reg.cpp" },
-    .flags = &.{"-DGGML_USE_CPU"},
-};
+/// `ggml`, the backend registry. `GGML_USE_CPU` and `GGML_USE_METAL` register
+/// the backends compiled in.
+const registry: Group = .{ .cpp = &.{ "ggml-backend-dl.cpp", "ggml-backend-reg.cpp" } };
+const registry_flags = [_][]const u8{"-DGGML_USE_CPU"};
+const registry_flags_metal = registry_flags ++ [_][]const u8{"-DGGML_USE_METAL"};
 
 /// `ggml-cpu` in ggml/src/ggml-cpu/CMakeLists.txt. Its groups get `cpu_flags`, or `cpu_flags_accelerate` on macOS.
 const cpu: Group = .{
@@ -48,6 +50,30 @@ const cpu_x86: Group = .{ .c = &.{"ggml-cpu/arch/x86/quants.c"}, .cpp = &.{"ggml
 const cpu_flags = [_][]const u8{ "-DGGML_USE_LLAMAFILE", "-DGGML_USE_CPU_REPACK" };
 const cpu_flags_accelerate = cpu_flags ++ [_][]const u8{ "-DGGML_USE_ACCELERATE", "-DACCELERATE_NEW_LAPACK", "-DACCELERATE_LAPACK_ILP64" };
 
+/// `ggml-metal` in ggml/src/ggml-metal/CMakeLists.txt, with
+/// `GGML_METAL_EMBED_LIBRARY`, ggml's default when Metal is on. ggml's CMake
+/// doesn't enable Objective-C, so it compiles the `.m` files with the C flags.
+const metal: Group = .{
+    .cpp = &.{
+        "ggml-metal/ggml-metal.cpp",        "ggml-metal/ggml-metal-device.cpp", "ggml-metal/ggml-metal-common.cpp",
+        "ggml-metal/ggml-metal-fusion.cpp", "ggml-metal/ggml-metal-ops.cpp",    "ggml-metal/ggml-metal-tuning.cpp",
+    },
+    .objc = &.{ "ggml-metal/ggml-metal-device.m", "ggml-metal/ggml-metal-context.m" },
+    .flags = &.{"-DGGML_METAL_EMBED_LIBRARY"},
+};
+
+/// `METALLIB_KERNEL_SOURCES` in ggml/src/ggml-metal/CMakeLists.txt: the kernels
+/// in ggml-metal/kernels/ that build/metal_embed.zig embeds. ggml-metal-device.m
+/// declares a symbol pair for each, so a missing name fails the link.
+const metal_kernels = [_][]const u8{
+    "fa_aux",      "fa_f16",          "fa_f32",     "fa_q4_0",    "fa_q4_1",     "fa_q5_0",       "fa_q5_1",
+    "fa_q8_0",     "fa_tensor",       "fa_vec_f16", "fa_vec_f32", "fa_vec_q4_0", "fa_vec_q4_1",   "fa_vec_q5_0",
+    "fa_vec_q5_1", "fa_vec_q8_0",     "mul_mv",     "mul_mv_mma", "mul_mm",      "mul_mm_tensor", "quantize",
+    "softmax",     "norm",            "unary",      "binbcast",   "reduce",      "tri",           "ssm",
+    "wkv",         "gated_delta_net", "solve_tri",  "rope",       "conv",        "upscale",       "argsort",
+    "pool",        "misc",
+};
+
 /// Returns the static library. `ggml_dir` is the `ggml/` directory of the
 /// transcribe.cpp package.
 pub fn library(
@@ -55,6 +81,7 @@ pub fn library(
     ggml_dir: std.Build.LazyPath,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
+    with_metal: bool,
 ) *std.Build.Step.Compile {
     const module = b.createModule(.{
         .target = cpuTarget(b, target),
@@ -90,7 +117,8 @@ pub fn library(
     }
 
     const src = ggml_dir.path(b, "src");
-    for ([_]Group{ base, registry }) |group| addGroup(b, module, src, group);
+    addGroup(b, module, src, base);
+    addGroup(b, module, src, .{ .cpp = registry.cpp, .flags = if (with_metal) &registry_flags_metal else &registry_flags });
     const cpu_arch: Group = switch (target.result.cpu.arch) {
         .aarch64 => cpu_arm,
         .x86_64 => cpu_x86,
@@ -106,14 +134,39 @@ pub fn library(
         .cpp = group.cpp,
         .flags = if (accelerate) &cpu_flags_accelerate else &cpu_flags,
     });
+    if (with_metal) {
+        if (target.result.os.tag != .macos) {
+            lib.step.dependOn(&b.addFail("-Dmetal needs a macOS target").step);
+            return lib;
+        }
+        addGroup(b, module, src, metal);
+        module.linkFramework("Foundation", .{});
+        module.linkFramework("Metal", .{});
+        const embed = b.addRunArtifact(b.addExecutable(.{
+            .name = "metal_embed",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("build/metal_embed.zig"),
+                .target = b.graph.host,
+            }),
+        }));
+        embed.addDirectoryArg(src);
+        const kernels = embed.addOutputFileArg("ggml-metal-embed.s");
+        embed.addArgs(&metal_kernels);
+        module.addAssemblyFile(kernels);
+    }
     return lib;
 }
 
 /// Adds the group's sources with the language standards transcribe.cpp's top-level
 /// CMakeLists.txt sets for every target, ggml's included: C11 and C++17, with
 /// `CMAKE_CXX_EXTENSIONS OFF` and CMake's default GNU extensions for C.
+/// Objective-C gets the C standard.
 pub fn addGroup(b: *std.Build, module: *std.Build.Module, root: std.Build.LazyPath, group: Group) void {
-    for ([_]struct { []const []const u8, []const u8 }{ .{ group.c, "-std=gnu11" }, .{ group.cpp, "-std=c++17" } }) |pair| {
+    for ([_]struct { []const []const u8, []const u8 }{
+        .{ group.c, "-std=gnu11" },
+        .{ group.cpp, "-std=c++17" },
+        .{ group.objc, "-std=gnu11" },
+    }) |pair| {
         const files, const std_flag = pair;
         if (files.len == 0) continue;
         module.addCSourceFiles(.{
