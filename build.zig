@@ -1,6 +1,7 @@
 const std = @import("std");
 const zon = @import("build.zig.zon");
 const brand = @import("src/brand.zig");
+const ggml = @import("build/ggml.zig");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -36,6 +37,9 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
+    // Only the engine links ggml (R1.3).
+    const transcribe_cpp = b.dependency("transcribe_cpp", .{});
+    engine.root_module.linkLibrary(ggml.library(b, transcribe_cpp.path("ggml"), target, optimize));
     b.installArtifact(daemon);
     b.installArtifact(engine);
 

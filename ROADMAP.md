@@ -702,7 +702,7 @@ murr/
     engine/                    compiled into murr-engine only
       main.zig                 fd setup, reader and compute threads
       worker.zig               message handling, transcribe.cpp calls
-      c.zig                    hand-written externs for transcribe.h and transcribe/vad.h
+      c.zig                    hand-written externs for transcribe.h, transcribe/vad.h and the ggml calls the engine makes
       abi_test.zig             struct size and alignment checks
     proto/
       engine.zig               frame encoding shared by daemon and engine
@@ -821,15 +821,16 @@ zig build dist               release archives
 
 ### 7.3 Engine build
 
-transcribe.cpp is fetched by tag with a content hash in `build.zig.zon`. Its vendored ggml is used as is: it is pinned to ggml commit `2ca3266` with six downstream patches already applied (see `ggml/UPSTREAM` in transcribe.cpp).
+transcribe.cpp is fetched by tag with a content hash in `build.zig.zon`, and Zig unpacks it into `zig-pkg/`, which git ignores. Its vendored ggml is used as is: it is pinned to ggml commit `2ca3266` with six downstream patches already applied (see `ggml/UPSTREAM` in transcribe.cpp).
 
 `build/ggml.zig` and `build/transcribe.zig` compile:
 
-- ggml core in C and C++: `ggml.c`, `ggml-alloc.c`, `ggml-quants.c`, `ggml-backend.cpp`, `ggml-backend-reg.cpp`, `ggml-threading.cpp`, `gguf.cpp`.
-- ggml-cpu, including the `arch/arm` or `arch/x86` sources and llamafile's `sgemm.cpp` (tinyBLAS), which transcribe.cpp always enables.
+- ggml core in C and C++, as CMake's `ggml-base` and `ggml` targets list it: `ggml.c`, `ggml.cpp`, `ggml-alloc.c`, `ggml-backend.cpp`, `ggml-backend-meta.cpp`, `ggml-opt.cpp`, `ggml-threading.cpp`, `ggml-quants.c`, `gguf.cpp`, and the backend registry in `ggml-backend-dl.cpp` and `ggml-backend-reg.cpp`.
+- ggml-cpu, including the `arch/arm` or `arch/x86` sources, the `amx/` and `tiled/` kernels, and llamafile's `sgemm.cpp` (tinyBLAS), which transcribe.cpp always enables.
 - ggml-metal on macOS. A build step concatenates `ggml-metal.metal` with the headers it includes, as `GGML_METAL_EMBED_LIBRARY` does in CMake, and exposes the source through a generated assembly file that uses `.incbin` with the symbol names ggml expects.
 - transcribe.cpp (C++17): `src/*.cpp`, the shared encoders the enabled families need (`conformer/`, `causal_lm/`, and so on), `src/arch/<family>/` for each enabled family, and `third_party/miniz`.
-- Defines `GGML_USE_CPU`, `GGML_USE_METAL`, `GGML_USE_LLAMAFILE`, `GGML_VERSION` and `GGML_COMMIT`, plus transcribe.cpp's version macros. C and C++ sources are built with `-fno-sanitize=undefined`, because ggml trips UBSan in Debug builds.
+- Each source group gets its CMake target's definitions: `GGML_USE_CPU` and `GGML_USE_METAL` on the registry, `GGML_USE_LLAMAFILE` and `GGML_USE_CPU_REPACK` on ggml-cpu, and `GGML_SCHED_MAX_COPIES=4`, `_XOPEN_SOURCE=600`, and `_GNU_SOURCE` on Linux or `_DARWIN_C_SOURCE` on macOS everywhere. On macOS, ggml-cpu also gets `GGML_USE_ACCELERATE`, `ACCELERATE_NEW_LAPACK` and `ACCELERATE_LAPACK_ILP64`, which arrive with Metal, because linking Accelerate needs the SDK lookup. `ggml-version.h`, generated from ggml's own `ggml-version.h.in`, supplies `GGML_VERSION` and `GGML_COMMIT`; transcribe.cpp's version macros come with its sources. C and C++ sources are built without sanitizers (`sanitize_c = .off`), because ggml trips UBSan in Debug builds.
+- On Apple silicon, ggml is always compiled for the baseline CPU (the M1), whatever `-Dcpu` says. transcribe.cpp's CMake turns `GGML_NATIVE` off there for the same reason: native tuning on an M2 or newer enables i8mm, ggml then compiles tinyBLAS out, and CPU inference runs 1.2 to 2.1 times slower.
 
 `src/transcribe-arch.cpp` lists every family in one static array and has no build-time selection. `build/transcribe.zig` generates a replacement that lists only the families in `-Dfamilies`. We will propose a `TRANSCRIBE_FAMILIES` CMake option upstream; if it lands, the generator goes away.
 

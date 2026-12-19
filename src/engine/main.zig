@@ -2,9 +2,11 @@
 //! A stub until v0.1 adds the engine protocol and transcribe.cpp.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const brand = @import("brand");
 const build_options = @import("build_options");
+const c = @import("c.zig");
 
 /// ROADMAP.md section 4.12: 1 is a general error.
 const exit_not_implemented: u8 = 1;
@@ -18,8 +20,18 @@ pub fn main(init: std.process.Init) !u8 {
 fn reportStub(io: Io, stderr_file: Io.File) !void {
     var stderr_buffer: [256]u8 = undefined;
     var stderr: Io.File.Writer = .initStreaming(stderr_file, io, &stderr_buffer);
-    try stderr.interface.print(stub_message, .{ brand.engine_name, build_options.version });
-    try stderr.interface.flush();
+    const out = &stderr.interface;
+    try out.print(stub_message, .{ brand.engine_name, build_options.version });
+    try out.print("ggml {s} ({s}), devices:", .{ std.mem.span(c.ggml_version()), std.mem.span(c.ggml_commit()) });
+    for (0..c.ggml_backend_dev_count()) |index| {
+        try out.print("{s} {s}", .{ if (index == 0) "" else ",", deviceName(index) });
+    }
+    try out.writeAll("\n");
+    try out.flush();
+}
+
+fn deviceName(index: usize) []const u8 {
+    return std.mem.span(c.ggml_backend_dev_name(c.ggml_backend_dev_get(index)));
 }
 
 const stub_message = "{s} {s}: the worker is not implemented yet\n";
@@ -34,7 +46,19 @@ test "engine stub message lands after what stderr already holds" {
 
     try reportStub(io, file);
 
-    const expected = std.fmt.comptimePrint("earlier line\n" ++ stub_message, .{ brand.engine_name, build_options.version });
-    var buffer: [expected.len + 1]u8 = undefined;
+    const expected = std.fmt.comptimePrint("earlier line\n" ++ stub_message ++ "ggml ", .{ brand.engine_name, build_options.version });
+    var buffer: [expected.len]u8 = undefined;
     try std.testing.expectEqualStrings(expected, buffer[0..try file.readPositionalAll(io, &buffer, 0)]);
+}
+
+test "engine links ggml with the CPU backend registered" {
+    for (0..c.ggml_backend_dev_count()) |index| {
+        if (std.mem.eql(u8, deviceName(index), "CPU")) return;
+    }
+    return error.NoCpuDevice;
+}
+
+test "engine ggml on Apple silicon is built without i8mm, which would turn tinyBLAS off" {
+    if (builtin.cpu.arch != .aarch64 or !builtin.os.tag.isDarwin()) return error.SkipZigTest;
+    try std.testing.expectEqual(0, c.ggml_cpu_has_matmul_int8());
 }
