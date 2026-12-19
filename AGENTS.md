@@ -23,11 +23,11 @@ Before implementing a change, ask whether it keeps the dictation loop fast and r
 
 ## Status
 
-The repository holds the design and a build skeleton: `zig build` produces stub `murr` and `murr-engine` executables, `murr-engine` links ggml with its CPU backend, and `murr version` is the only command. Most commands and paths in this file describe the target layout in `ROADMAP.md`. When something doesn't exist yet, create it where `ROADMAP.md` puts it instead of inventing another layout. Don't document a command in `README.md` before it exists. Update this table in the change that moves a milestone.
+The repository holds the design and a build skeleton: `zig build` produces stub `murr` and `murr-engine` executables, `murr-engine` links transcribe.cpp and ggml's CPU backend, and `murr version` is the only command. Most commands and paths in this file describe the target layout in `ROADMAP.md`. When something doesn't exist yet, create it where `ROADMAP.md` puts it instead of inventing another layout. Don't document a command in `README.md` before it exists. Update this table in the change that moves a milestone.
 
 | Milestone | Scope | Status |
 | --- | --- | --- |
-| v0.1 hear | `build.zig` for transcribe.cpp and ggml, `murr-engine`, `murr once`, `murr transcribe`, `model pull`, engine benchmarks | in progress: ggml CPU build |
+| v0.1 hear | `build.zig` for transcribe.cpp and ggml, `murr-engine`, `murr once`, `murr transcribe`, `model pull`, engine benchmarks | in progress: transcribe.cpp CPU build |
 | v0.2 daemon | Loop, session, trigger, supervisor, IPC and CLI, config, paste, history, cues, `status --follow`, `doctor` | not started |
 | v0.3 app | Menu bar item, pill, signed and notarized `.app`, Homebrew cask | not started |
 | v0.4 hotkeys | Carbon and event-tap backends | not started |
@@ -199,7 +199,7 @@ Each upgrade is its own pull request (R6.7).
 ### Adding a model or a family
 
 - A catalog entry in `models/catalog.zon` needs a pinned revision, SHA-256, size, license, and capabilities. Check that the license allows listing the model, and record any attribution it requires (Parakeet is CC-BY-4.0).
-- A new family goes into `-Dfamilies` in `build/transcribe.zig`, gets golden fixtures in `tests/fixtures/`, and records its WER, latency, and footprint in `docs/benchmarks.md`.
+- A new family goes into the default `-Dfamilies` in `build/transcribe.zig`, gets golden fixtures in `tests/fixtures/`, and records its WER, latency, and footprint in `docs/benchmarks.md`.
 
 ## Zig conventions
 

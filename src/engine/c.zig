@@ -15,3 +15,16 @@ pub extern fn ggml_backend_dev_name(device: *BackendDevice) [*:0]const u8;
 
 /// ggml/include/ggml-cpu.h: 1 when ggml-cpu was compiled with i8mm.
 pub extern fn ggml_cpu_has_matmul_int8() c_int;
+
+/// include/transcribe.h. Both return static strings.
+pub extern fn transcribe_version() [*:0]const u8;
+pub extern fn transcribe_version_commit() [*:0]const u8;
+
+/// `transcribe_abi_struct` in include/transcribe.h, with the IDs the engine uses.
+pub const AbiStruct = enum(c_int) {
+    model_load_params = 0,
+    _,
+};
+
+/// include/transcribe.h: the size of the struct, or 0 for an ID it doesn't know.
+pub extern fn transcribe_abi_struct_size(which: AbiStruct) usize;

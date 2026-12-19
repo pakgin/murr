@@ -1,5 +1,5 @@
 //! The transcription worker that murr starts (ROADMAP.md section 4.4).
-//! A stub until v0.1 adds the engine protocol and transcribe.cpp.
+//! A stub until v0.1 adds the engine protocol: it reports the libraries it links.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -26,7 +26,11 @@ fn reportStub(io: Io, stderr_file: Io.File) !void {
     for (0..c.ggml_backend_dev_count()) |index| {
         try out.print("{s} {s}", .{ if (index == 0) "" else ",", deviceName(index) });
     }
-    try out.writeAll("\n");
+    try out.print("\ntranscribe {s} ({s}), model load params: {d} bytes\n", .{
+        std.mem.span(c.transcribe_version()),
+        std.mem.span(c.transcribe_version_commit()),
+        c.transcribe_abi_struct_size(.model_load_params),
+    });
     try out.flush();
 }
 
@@ -61,4 +65,9 @@ test "engine links ggml with the CPU backend registered" {
 test "engine ggml on Apple silicon is built without i8mm, which would turn tinyBLAS off" {
     if (builtin.cpu.arch != .aarch64 or !builtin.os.tag.isDarwin()) return error.SkipZigTest;
     try std.testing.expectEqual(0, c.ggml_cpu_has_matmul_int8());
+}
+
+test "engine links transcribe.cpp, whose ABI query sizes only the structs it knows" {
+    try std.testing.expect(c.transcribe_abi_struct_size(.model_load_params) > 0);
+    try std.testing.expectEqual(0, c.transcribe_abi_struct_size(@fromBackingInt(@intCast(1000))));
 }

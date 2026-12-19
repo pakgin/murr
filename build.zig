@@ -2,11 +2,13 @@ const std = @import("std");
 const zon = @import("build.zig.zon");
 const brand = @import("src/brand.zig");
 const ggml = @import("build/ggml.zig");
+const transcribe = @import("build/transcribe.zig");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const test_filters = b.option([]const []const u8, "test-filter", "Run only tests whose name matches") orelse &.{};
+    const families = b.option([]const u8, "families", "transcribe.cpp families compiled into the engine, comma-separated") orelse transcribe.default_families;
 
     const options = b.addOptions();
     options.addOption([]const u8, "version", zon.version);
@@ -37,8 +39,9 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
-    // Only the engine links ggml (R1.3).
+    // Only the engine links transcribe.cpp and ggml (R1.3).
     const transcribe_cpp = b.dependency("transcribe_cpp", .{});
+    engine.root_module.linkLibrary(transcribe.library(b, transcribe_cpp, target, optimize, families));
     engine.root_module.linkLibrary(ggml.library(b, transcribe_cpp.path("ggml"), target, optimize));
     b.installArtifact(daemon);
     b.installArtifact(engine);
@@ -46,6 +49,14 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run unit and integration tests");
     for ([_]*std.Build.Step.Compile{ daemon, engine }) |exe| {
         const tests = b.addTest(.{ .root_module = exe.root_module, .filters = test_filters });
+        test_step.dependOn(&b.addRunArtifact(tests).step);
+    }
+    // The build helpers run on the host whatever -Dtarget says.
+    for ([_][]const u8{ "build/transcribe.zig", "build/family_registry.zig" }) |path| {
+        const tests = b.addTest(.{
+            .root_module = b.createModule(.{ .root_source_file = b.path(path), .target = b.graph.host }),
+            .filters = test_filters,
+        });
         test_step.dependOn(&b.addRunArtifact(tests).step);
     }
 }
