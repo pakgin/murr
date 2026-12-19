@@ -1,8 +1,7 @@
 //! ggml from transcribe.cpp's vendored copy, compiled as transcribe.cpp's CMake
 //! build compiles it for the CPU backend (ROADMAP.md section 7.3): the
 //! `ggml-base`, `ggml` and `ggml-cpu` targets in one static library, with
-//! llamafile's tinyBLAS on and OpenMP off. Accelerate and Metal need the macOS
-//! SDK lookup and arrive with it.
+//! llamafile's tinyBLAS on, OpenMP off, and Accelerate on macOS.
 
 const std = @import("std");
 
@@ -30,9 +29,7 @@ const registry: Group = .{
     .flags = &.{"-DGGML_USE_CPU"},
 };
 
-/// `ggml-cpu` in ggml/src/ggml-cpu/CMakeLists.txt, with `GGML_LLAMAFILE`, which
-/// transcribe.cpp forces on, and `GGML_CPU_REPACK`, which is ggml's default.
-const cpu_flags: []const []const u8 = &.{ "-DGGML_USE_LLAMAFILE", "-DGGML_USE_CPU_REPACK" };
+/// `ggml-cpu` in ggml/src/ggml-cpu/CMakeLists.txt. Its groups get `cpu_flags`, or `cpu_flags_accelerate` on macOS.
 const cpu: Group = .{
     .c = &.{ "ggml-cpu/ggml-cpu.c", "ggml-cpu/quants.c" },
     .cpp = &.{
@@ -42,10 +39,14 @@ const cpu: Group = .{
         "ggml-cpu/unary-ops.cpp",       "ggml-cpu/vec.cpp",                "ggml-cpu/ops.cpp",
         "ggml-cpu/llamafile/sgemm.cpp",
     },
-    .flags = cpu_flags,
 };
-const cpu_arm: Group = .{ .c = &.{"ggml-cpu/arch/arm/quants.c"}, .cpp = &.{"ggml-cpu/arch/arm/repack.cpp"}, .flags = cpu_flags };
-const cpu_x86: Group = .{ .c = &.{"ggml-cpu/arch/x86/quants.c"}, .cpp = &.{"ggml-cpu/arch/x86/repack.cpp"}, .flags = cpu_flags };
+const cpu_arm: Group = .{ .c = &.{"ggml-cpu/arch/arm/quants.c"}, .cpp = &.{"ggml-cpu/arch/arm/repack.cpp"} };
+const cpu_x86: Group = .{ .c = &.{"ggml-cpu/arch/x86/quants.c"}, .cpp = &.{"ggml-cpu/arch/x86/repack.cpp"} };
+
+/// `GGML_LLAMAFILE`, which transcribe.cpp forces on, and `GGML_CPU_REPACK` and,
+/// on Apple, `GGML_ACCELERATE`, which are ggml's defaults.
+const cpu_flags = [_][]const u8{ "-DGGML_USE_LLAMAFILE", "-DGGML_USE_CPU_REPACK" };
+const cpu_flags_accelerate = cpu_flags ++ [_][]const u8{ "-DGGML_USE_ACCELERATE", "-DACCELERATE_NEW_LAPACK", "-DACCELERATE_LAPACK_ILP64" };
 
 /// Returns the static library. `ggml_dir` is the `ggml/` directory of the
 /// transcribe.cpp package.
@@ -89,12 +90,22 @@ pub fn library(
     }
 
     const src = ggml_dir.path(b, "src");
-    for ([_]Group{ base, registry, cpu }) |group| addGroup(b, module, src, group);
-    switch (target.result.cpu.arch) {
-        .aarch64 => addGroup(b, module, src, cpu_arm),
-        .x86_64 => addGroup(b, module, src, cpu_x86),
-        else => |arch| lib.step.dependOn(&b.addFail(b.fmt("ggml: no CPU backend sources for {t}", .{arch})).step),
-    }
+    for ([_]Group{ base, registry }) |group| addGroup(b, module, src, group);
+    const cpu_arch: Group = switch (target.result.cpu.arch) {
+        .aarch64 => cpu_arm,
+        .x86_64 => cpu_x86,
+        else => |arch| {
+            lib.step.dependOn(&b.addFail(b.fmt("ggml: no CPU backend sources for {t}", .{arch})).step);
+            return lib;
+        },
+    };
+    const accelerate = target.result.os.tag == .macos;
+    if (accelerate) module.linkFramework("Accelerate", .{});
+    for ([_]Group{ cpu, cpu_arch }) |group| addGroup(b, module, src, .{
+        .c = group.c,
+        .cpp = group.cpp,
+        .flags = if (accelerate) &cpu_flags_accelerate else &cpu_flags,
+    });
     return lib;
 }
 
