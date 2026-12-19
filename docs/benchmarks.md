@@ -51,6 +51,18 @@ What this means for the design:
 - The status item and menu are the largest single cost (+5.8 MB). v0.3 measures a text title or a template image drawn in code instead of the SF Symbol.
 - The skeleton is not the finished app. The UI-build budget (18 MB) is an estimate until v0.3 measures the real daemon.
 
+## Stub binaries with transcribe.cpp
+
+Measured 2026-12-18 on an Apple M5 with 32 GB, macOS 27.2.1, Zig 0.17.1, `zig build -Doptimize=ReleaseSmall`, from `ls -l`. `murr-engine` links transcribe.cpp v0.6.0 and ggml's CPU backend, and only reports their versions and one ABI size.
+
+| Target | `murr` | `murr-engine`, default families (whisper, silero_vad) | `murr-engine`, all 25 families |
+| --- | --- | --- | --- |
+| aarch64-macos (native) | 166,296 B | 1,093,720 B | 1,093,992 B |
+| x86_64-linux-gnu.2.31 | 149,600 B | 1,875,144 B | 3,497,664 B |
+| aarch64-linux-gnu.2.31 | 145,832 B | 1,860,664 B | 3,312,400 B |
+
+These are not the engine's real size. The stub never calls the model loader, so on macOS the linker drops every family: all 25 families add 272 bytes. The Linux link keeps more of them. The engine's size with a loaded model is measured once the worker calls the loader.
+
 ## To be measured
 
 | Milestone | Measurement |

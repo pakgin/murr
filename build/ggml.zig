@@ -11,8 +11,8 @@ const std = @import("std");
 const version = .{ .major = 1, .minor = 1, .patch = 0 };
 const commit = "2ca3266";
 
-/// One CMake target: its sources under ggml/src and its own definitions.
-const Group = struct {
+/// One CMake target, or part of one: its sources under a root directory and its own flags.
+pub const Group = struct {
     c: []const []const u8 = &.{},
     cpp: []const []const u8 = &.{},
     flags: []const []const u8 = &.{},
@@ -98,9 +98,11 @@ pub fn library(
     return lib;
 }
 
-fn addGroup(b: *std.Build, module: *std.Build.Module, root: std.Build.LazyPath, group: Group) void {
-    // CMake builds ggml with c_std_11 and cxx_std_17 and keeps GNU extensions on.
-    for ([_]struct { []const []const u8, []const u8 }{ .{ group.c, "-std=gnu11" }, .{ group.cpp, "-std=gnu++17" } }) |pair| {
+/// Adds the group's sources with the language standards transcribe.cpp's top-level
+/// CMakeLists.txt sets for every target, ggml's included: C11 and C++17, with
+/// `CMAKE_CXX_EXTENSIONS OFF` and CMake's default GNU extensions for C.
+pub fn addGroup(b: *std.Build, module: *std.Build.Module, root: std.Build.LazyPath, group: Group) void {
+    for ([_]struct { []const []const u8, []const u8 }{ .{ group.c, "-std=gnu11" }, .{ group.cpp, "-std=c++17" } }) |pair| {
         const files, const std_flag = pair;
         if (files.len == 0) continue;
         module.addCSourceFiles(.{
