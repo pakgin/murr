@@ -1,6 +1,6 @@
 # AGENTS.md
 
-handyz runs all day on other people's machines: Macs with different keyboards and permission states, and Linux desktops from X11 to GNOME on Wayland. Design and test changes for that whole range, not for one setup.
+murr runs all day on other people's machines: Macs with different keyboards and permission states, and Linux desktops from X11 to GNOME on Wayland. Design and test changes for that whole range, not for one setup.
 
 Read [RULES.md](RULES.md) first. It takes precedence over this file and over [ROADMAP.md](ROADMAP.md). Cite rule IDs in plans, reviews, commits, and pull requests. Only the repository owner can request changes to `RULES.md`, and no agent marks a pull request that changes it ready or merges it (R0.1).
 
@@ -8,7 +8,7 @@ Read [RULES.md](RULES.md) first. It takes precedence over this file and over [RO
 
 ## What we are building
 
-A local dictation tool. The user holds a hotkey, speaks, and the text appears in the focused app. A small daemon (`handyz`) owns audio, hotkeys, UI, the socket, and text output. A separate worker (`handyz-engine`) runs transcribe.cpp, and exits when idle.
+A local dictation tool. The user holds a hotkey, speaks, and the text appears in the focused app. A small daemon (`murr`) owns audio, hotkeys, UI, the socket, and text output. A separate worker (`murr-engine`) runs transcribe.cpp, and exits when idle.
 
 Weigh every change against these properties:
 
@@ -23,11 +23,11 @@ Before implementing a change, ask whether it keeps the dictation loop fast and r
 
 ## Status
 
-The repository holds the design and a build skeleton: `zig build` produces stub `handyz` and `handyz-engine` executables, and `handyz version` is the only command. Most commands and paths in this file describe the target layout in `ROADMAP.md`. When something doesn't exist yet, create it where `ROADMAP.md` puts it instead of inventing another layout. Don't document a command in `README.md` before it exists. Update this table in the change that moves a milestone.
+The repository holds the design and a build skeleton: `zig build` produces stub `murr` and `murr-engine` executables, and `murr version` is the only command. Most commands and paths in this file describe the target layout in `ROADMAP.md`. When something doesn't exist yet, create it where `ROADMAP.md` puts it instead of inventing another layout. Don't document a command in `README.md` before it exists. Update this table in the change that moves a milestone.
 
 | Milestone | Scope | Status |
 | --- | --- | --- |
-| v0.1 hear | `build.zig` for transcribe.cpp and ggml, `handyz-engine`, `handyz once`, `handyz transcribe`, `model pull`, engine benchmarks | in progress: build skeleton |
+| v0.1 hear | `build.zig` for transcribe.cpp and ggml, `murr-engine`, `murr once`, `murr transcribe`, `model pull`, engine benchmarks | in progress: build skeleton |
 | v0.2 daemon | Loop, session, trigger, supervisor, IPC and CLI, config, paste, history, cues, `status --follow`, `doctor` | not started |
 | v0.3 app | Menu bar item, pill, signed and notarized `.app`, Homebrew cask | not started |
 | v0.4 hotkeys | Carbon and event-tap backends | not started |
@@ -82,21 +82,21 @@ Run commands from the repository root with Zig 0.17.1, which `build.zig.zon` and
 | Daemon has no inference code (R1.3) | `zig build check-boundaries` |
 | Benchmarks | `zig build bench` (daemon numbers from v0.2) |
 | Format check (skips hidden directories such as `.zig-cache`) | `zig fmt --check .` |
-| macOS app bundle | `zig build app -Dsign-identity="handyz dev"` (v0.3) |
-| Transcribe a file | `./zig-out/bin/handyz transcribe tests/fixtures/<clip>.wav` |
-| Run the daemon in the foreground | `./zig-out/bin/handyz daemon --foreground` (v0.2) |
+| macOS app bundle | `zig build app -Dsign-identity="murr dev"` (v0.3) |
+| Transcribe a file | `./zig-out/bin/murr transcribe tests/fixtures/<clip>.wav` |
+| Run the daemon in the foreground | `./zig-out/bin/murr daemon --foreground` (v0.2) |
 
 Give a test a distinctive name, filter on it, and check that the intended tests ran.
 
 ## Declaring work ready
 
-Don't call work ready, done, or complete until you have run the freshly built binary from this checkout (`./zig-out/bin/handyz`, never an installed copy) and exercised the change on its happy path. Passing tests are necessary, not sufficient.
+Don't call work ready, done, or complete until you have run the freshly built binary from this checkout (`./zig-out/bin/murr`, never an installed copy) and exercised the change on its happy path. Passing tests are necessary, not sufficient.
 
 1. `zig build` succeeds, `zig fmt --check` is clean, and `zig build test` passes.
 2. Focused tests for the changed paths pass, and every path you mapped has a before and after result.
 3. Exercise the change:
-   - Engine or model changes: run `handyz transcribe` on the fixtures, once on Metal and once with `--backend cpu`.
-   - Daemon changes: run `handyz daemon --foreground` with `audio.device = "file:<fixture>"` and `output.method = "none"`, drive it with `handyz start`, `handyz stop`, and `handyz status --follow`, and read the log.
+   - Engine or model changes: run `murr transcribe` on the fixtures, once on Metal and once with `--backend cpu`.
+   - Daemon changes: run `murr daemon --foreground` with `audio.device = "file:<fixture>"` and `output.method = "none"`, drive it with `murr start`, `murr stop`, and `murr status --follow`, and read the log.
    - UI, hotkey, paste, and permission changes need a real desktop session. If you can't run one, say so and ask the user to verify.
 4. Confirm there was no crash, stderr and the log have no errors, and the behavior matches what you are about to report.
 5. For a performance or size change, report the measured before and after from `zig build bench`, on the same target with the same build options.
@@ -105,11 +105,11 @@ If you can't run the binary, a display, or the target platform, say so and ask t
 
 ## Working on someone's machine
 
-handyz uses the microphone, the clipboard, and synthetic key events. On a developer's machine, those interfere with what the developer is doing.
+murr uses the microphone, the clipboard, and synthetic key events. On a developer's machine, those interfere with what the developer is doing.
 
 - Don't open the microphone, post key events, or change the clipboard on the user's machine without asking. Runs you start yourself use the `file:` audio backend and `output.method = "none"`.
 - Don't reset or edit privacy permissions (`tccutil reset`, System Settings), and don't add the user to the `input` group.
-- Don't run `handyz service install` or change login items without asking.
+- Don't run `murr service install` or change login items without asking.
 - Sign macOS dev builds with a stable self-signed identity (`-Dsign-identity`). Zig's default ad-hoc signature changes on every build, so TCC treats each build as a new app and the permission grants stop applying.
 - Run Linux injection tests under Xvfb or headless sway, never in the user's session.
 
@@ -118,13 +118,13 @@ handyz uses the microphone, the clipboard, and synthetic key events. On a develo
 - Format with `zig fmt`. Use `camelCase` for functions, `snake_case` for variables, fields, and files, and `PascalCase` for types. Use `pub` only for declarations used outside the file.
 - Put the unit in the name: `_ms`, `_secs`, `_bytes`, `_samples` (R1.7).
 - In `ui.m`, use ARC, AppKit, and Core Graphics only (no SwiftUI, no web views). Prefix every exported function with `ui_` and declare it in `ui.h`.
-- Write `handyz` in lowercase except in exact identifiers. CLI flags are kebab-case. Config keys and JSON fields are `snake_case`.
+- Write `murr` in lowercase except in exact identifiers. CLI flags are kebab-case. Config keys and JSON fields are `snake_case`.
 - No emoji in code, output, or docs, except when quoting an OS label exactly. Don't use a double hyphen as a dash in prose.
 - Treat any fixture, log, or screenshot you plan to commit as public: synthetic data, CC0 audio, and paths like `/Users/example/` (R4.8). Don't commit `zig-out/`, `.zig-cache/`, models, or recordings.
 
 ## Architecture
 
-There are two executables. `handyz` is the daemon, the CLI, and the UI, and it never links inference code (R1.3). `handyz-engine` is the worker. `ROADMAP.md` sections 3 and 4 describe both, and section 6 has the full repository layout.
+There are two executables. `murr` is the daemon, the CLI, and the UI, and it never links inference code (R1.3). `murr-engine` is the worker. `ROADMAP.md` sections 3 and 4 describe both, and section 6 has the full repository layout.
 
 ### Ownership map
 
@@ -145,7 +145,7 @@ Paths in this table are relative to `src/`.
 | Config keys and defaults | `config/schema.zig`. Parsing and layering in `config/load.zig`, upgrades in `config/migrate.zig` (R5.4, R5.5). |
 | Model catalog and downloads | `models/`. |
 | Text rules after transcription | `daemon/textproc.zig`. |
-| Post-processing steps | `daemon/postprocess.zig`. The LLM client runs as `handyz _llm` from `llm/client.zig`. |
+| Post-processing steps | `daemon/postprocess.zig`. The LLM client runs as `murr _llm` from `llm/client.zig`. |
 | History | `daemon/history.zig`. |
 | Cues and status events | `daemon/feedback.zig`. |
 | Audio capture | Interface in `audio/capture.zig`, ring in `audio/ring.zig`, backends in `platform/<os>/`. |
@@ -231,11 +231,11 @@ Each upgrade is its own pull request (R6.7).
 - `ROADMAP.md` is the target design. Keep it true: when a change alters a decision, table, limit, protocol, or flow, update it in the same change.
 - `docs/benchmarks.md` holds measurements only. Update it from `zig build bench` output, with the machine, date, and build options, never with estimates.
 - `README.md`, once it exists, describes only what exists.
-- When handyz takes something new from Handy or another project, add it to the credits in `ROADMAP.md` section 15 (R8.5).
+- When murr takes something new from Handy or another project, add it to the credits in `ROADMAP.md` section 15 (R8.5).
 
 ## What not to do
 
-- Don't link transcribe.cpp, ggml, or C++ into `handyz`, and don't import `engine/` from daemon code (R1.3).
+- Don't link transcribe.cpp, ggml, or C++ into `murr`, and don't import `engine/` from daemon code (R1.3).
 - Don't add a repeating timer, a polling loop, or a thread that runs while idle (R2.1).
 - Don't block the core thread, or allocate or lock in the audio callback (R2.3, R2.4).
 - Don't call wtype, ydotool, xdotool, or similar tools from a default code path. They are reachable only through `output.method = "command"`.

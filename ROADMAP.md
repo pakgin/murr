@@ -1,9 +1,8 @@
-# handyz roadmap
+# murr roadmap
 
 Status: draft, revised 2026-12-18.
-Working name: `handyz`, a placeholder that changes before any public release (see [Name](#14-name)).
 
-handyz is a local speech-to-text dictation tool for macOS and Linux, written in Zig. You hold a hotkey, speak, and the text is pasted into the focused app; audio never leaves the machine. It follows the workflow of [Handy](https://github.com/cjpais/Handy) and uses the same inference library, [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp). The design target is idle cost: the resident process holds no model and no inference runtime and wakes only on input, while the model runs in a worker process that exits when idle.
+murr is a local speech-to-text dictation tool for macOS and Linux, written in Zig. You hold a hotkey, speak, and the text is pasted into the focused app; audio never leaves the machine. It follows the workflow of [Handy](https://github.com/cjpais/Handy) and uses the same inference library, [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp). The design target is idle cost: the resident process holds no model and no inference runtime and wakes only on input, while the model runs in a worker process that exits when idle.
 
 Measurements behind the numbers in this document are in [docs/benchmarks.md](docs/benchmarks.md).
 
@@ -50,7 +49,7 @@ Out of scope before 1.0:
 | Area | Decision | Reason |
 | --- | --- | --- |
 | Engine library | transcribe.cpp 0.6.x (MIT), GGUF models | One C API covers Whisper, Parakeet, Moonshine and Silero VAD on ggml. Weights are memory-mapped on CPU and Metal. It is Handy's engine, so models and behavior match. |
-| Process model | Inference in a separate `handyz-engine` worker | The daemon never links ggml. Unloading means the worker exits, which returns all of its memory. A crash or GPU hang in the engine does not take the daemon down, and the worker needs no OS permissions. |
+| Process model | Inference in a separate `murr-engine` worker | The daemon never links ggml. Unloading means the worker exits, which returns all of its memory. A crash or GPU hang in the engine does not take the daemon down, and the worker needs no OS permissions. |
 | Engine families | Whisper and Silero VAD first, Parakeet and Moonshine in v0.6 | Families are a build option (`-Dfamilies=`); adding one needs no engine code. |
 | Build | Pure `build.zig`, including transcribe.cpp and ggml | One toolchain and pinned dependencies through `build.zig.zon`. The cost is keeping our source lists in step with upstream CMake ([7.3](#73-engine-build)). |
 | Zig | 0.17.1, pinned | Latest stable release (2026-11-02). fx pins the same version. |
@@ -72,21 +71,21 @@ Out of scope before 1.0:
         hotkey · menu · CLI
                 │
 ┌───────────────▼────────────────┐   framed binary    ┌──────────────────────────┐
-│ handyz daemon (long-running)   │◄──────────────────►│ handyz-engine (worker)   │
+│ murr daemon (long-running)     │◄──────────────────►│ murr-engine (worker)     │
 │ loop, session, trigger         │   socketpair       │ transcribe.cpp + ggml    │
 │ audio capture, inject, ui      │                    │ VAD + STT, one model     │
 │ ipc server, config, history    │                    │ no permissions, no net   │
 └──────┬─────────────────┬───────┘                    └──────────────────────────┘
        │ unix socket     │ spawn, short-lived
-  handyz <command>    handyz _llm · handyz model pull · user post_process commands
+  murr <command>      murr _llm · murr model pull · user post_process commands
 ```
 
 | Process | Lifetime | Owns |
 | --- | --- | --- |
-| `handyz daemon` (on macOS, the app itself) | Login to logout | OS permissions, audio capture, hotkeys, UI, the socket, config, history. Links no inference code. |
-| `handyz-engine` | From the first recording until `engine.idle_secs` after the last job | The model, the VAD model, all ggml and Metal state. Receives PCM, returns text. |
-| Helpers: `handyz _llm`, `handyz model pull`, user commands | One request | Network and TLS state, user scripts. Keeps HTTP code paths out of the daemon's resident memory between uses. |
-| CLI clients: `handyz toggle`, `handyz status`, and so on | One request | Nothing. Connect, send, print, exit. |
+| `murr daemon` (on macOS, the app itself) | Login to logout | OS permissions, audio capture, hotkeys, UI, the socket, config, history. Links no inference code. |
+| `murr-engine` | From the first recording until `engine.idle_secs` after the last job | The model, the VAD model, all ggml and Metal state. Receives PCM, returns text. |
+| Helpers: `murr _llm`, `murr model pull`, user commands | One request | Network and TLS state, user scripts. Keeps HTTP code paths out of the daemon's resident memory between uses. |
+| CLI clients: `murr toggle`, `murr status`, and so on | One request | Nothing. Connect, send, print, exit. |
 
 The daemon and the engine are separate executables rather than one binary with an `engine` subcommand. That way the daemon contains no C++ runtime, no ggml static initializers and no embedded Metal library, so its binary and idle footprint stay small. On macOS both are signed Mach-O files inside the bundle.
 
@@ -94,13 +93,13 @@ The daemon and the engine are separate executables rather than one binary with a
 
 Handy 0.10.3 (2026-12-07) is the reference design. Rows marked "same" follow Handy directly; the others differ for the reason given.
 
-| Concern | Handy 0.10 | handyz | Why |
+| Concern | Handy 0.10 | murr | Why |
 | --- | --- | --- | --- |
 | Shell | Tauri v2, web frontend in a WebKit webview | AppKit status item and Core Graphics panel on macOS, SNI tray on Linux, no web content | The webview helpers are most of Handy's idle memory ([benchmarks](docs/benchmarks.md)). |
 | Settings | Settings window | TOML file and menu toggles | Scope. |
 | Audio capture | `handy-recorder` on a cpal fork, `rubato` resampling | AudioQueue delivering 16 kHz mono float on macOS; PulseAudio simple API on Linux | The OS converts the format, so there is no resampler in our code. |
 | VAD | Silero VAD v6.2 GGUF through transcribe.cpp | Same, inside the worker | Same. |
-| Inference | transcribe.cpp in a supervised child process with CPU fallback | `handyz-engine`, same structure | Same, plus the worker exits on idle unload. |
+| Inference | transcribe.cpp in a supervised child process with CPU fallback | `murr-engine`, same structure | Same, plus the worker exits on idle unload. |
 | Model unload | Never, immediately, 2, 5 (default), 10 or 15 minutes, 1 hour | `engine.idle_secs`, default 300 | Same default. |
 | Activation | Toggle, push-to-talk, hold-or-toggle (300 ms) | Same three modes and threshold | Same. |
 | Shortcuts | `handy-keys` on macOS and Windows, Tauri plugin on Linux, Carbon fallback under Secure Input | Carbon by default on macOS, listen-only event tap for modifier-only keys; portal, X11, evdev or compositor binds on Linux | Carbon needs no permission prompt. |
@@ -113,7 +112,7 @@ Handy 0.10.3 (2026-12-07) is the reference design. Rows marked "same" follow Han
 ### 3.3 One dictation, end to end
 
 1. The user holds Ctrl+Option+Space. Carbon delivers `kEventHotKeyPressed` on the main thread, and `trigger` emits `press`.
-2. `session` moves from idle to recording. It opens the microphone, plays the start cue, shows the pill, registers Escape as a temporary cancel hotkey, creates a job and asks `supervisor` for an engine. If no worker is running, the supervisor spawns `handyz-engine` and sends `load`, which overlaps with the user speaking.
+2. `session` moves from idle to recording. It opens the microphone, plays the start cue, shows the pill, registers Escape as a temporary cancel hotkey, creates a job and asks `supervisor` for an engine. If no worker is running, the supervisor spawns `murr-engine` and sends `load`, which overlaps with the user speaking.
 3. The audio thread writes 16 kHz float frames into a lock-free ring and wakes the loop about every 20 ms. The loop drains the ring, keeps a 16-bit copy of the utterance, computes RMS for the pill and forwards the frames to the worker. The worker reads frames while its model is still loading, so nothing waits on the load.
 4. The worker feeds each frame to the streaming VAD (`transcribe_vad_stream_feed`) and buffers it.
 5. The user releases the key after holding it for more than 300 ms, so `trigger` emits `stop`. `session` closes the microphone and sends `end`.
@@ -206,7 +205,7 @@ All backends deliver 16 kHz mono `f32`.
 
 - macOS: `AudioQueueNewInput` with 16 kHz mono packed Float32. AudioQueue accepts this format and converts from the device rate (checked locally; conversion quality is checked against a reference resampler in v0.1). Three buffers of 20 ms. The device is selected by UID through `kAudioQueueProperty_CurrentDevice`. A property listener on the default input device raises `device_lost`.
 - Linux: the PulseAudio simple API (`pa_simple_new` with `PA_STREAM_RECORD`, `PA_SAMPLE_FLOAT32LE`, 16000 Hz, 1 channel) on a reader thread. It runs on PipeWire through pipewire-pulse. `libpulse-simple.so.0` is loaded with `dlopen`.
-- `file:<path>`: reads a WAV and plays it into the ring in real time or as fast as possible. Tests, benchmarks and `handyz transcribe` use it.
+- `file:<path>`: reads a WAV and plays it into the ring in real time or as fast as possible. Tests, benchmarks and `murr transcribe` use it.
 
 The ring is single-producer, single-consumer, lock-free, with a capacity of 32768 samples (2 s). Overflow drops the oldest samples and increments a counter shown in `status`. The utterance copy is 16-bit and grows in 1 s chunks up to `audio.max_record_secs` (default 300, at most 9.6 MB). It is freed when the job finishes.
 
@@ -216,12 +215,12 @@ The start cue plays while the microphone opens. Samples captured during the cue'
 
 ### 4.4 Engine worker and protocol
 
-`handyz-engine` is a Zig program linking transcribe.cpp. It has two threads: a reader that decodes frames from fd 3 and sets an atomic cancel flag on `cancel`, and a compute thread that runs VAD and transcription. `transcribe_set_abort_callback` reads the cancel flag.
+`murr-engine` is a Zig program linking transcribe.cpp. It has two threads: a reader that decodes frames from fd 3 and sets an atomic cancel flag on `cancel`, and a compute thread that runs VAD and transcription. `transcribe_set_abort_callback` reads the cancel flag.
 
 The daemon starts it with `posix_spawn`, passing one end of `socketpair(AF_UNIX, SOCK_STREAM)` as fd 3, stdin from `/dev/null`, and stderr into the daemon log with an `[engine]` prefix:
 
 ```
-handyz-engine --fd 3 --backend auto|metal|cpu --threads N
+murr-engine --fd 3 --backend auto|metal|cpu --threads N
 ```
 
 Each frame is a little-endian `u32` length, a `u8` type, and a payload of at most 1 MiB. Payloads are fixed structs and length-prefixed strings encoded by `proto/engine.zig`; there is no JSON on this path. Both binaries ship together, so a protocol version mismatch means a broken install: the daemon logs it and refuses to use the worker.
@@ -289,9 +288,9 @@ Initial entries (Q8_0 sizes from the transcribe.cpp and Handy catalogs):
 
 Moonshine's older non-streaming models for other languages use a non-commercial license and are left out of the catalog. v0.6 picks the default model by benchmark ([milestones](#12-milestones)).
 
-Files live in `$XDG_DATA_HOME/handyz/models/<id>-<quant>.gguf` (default `~/.local/share/handyz/models` on both platforms). `model.paths` adds read-only directories to search, for example Handy's model folder so its downloads can be reused. `model.id` can also be a path to any `.gguf`, which skips the catalog and the checksum.
+Files live in `$XDG_DATA_HOME/murr/models/<id>-<quant>.gguf` (default `~/.local/share/murr/models` on both platforms). `model.paths` adds read-only directories to search, for example Handy's model folder so its downloads can be reused. `model.id` can also be a path to any `.gguf`, which skips the catalog and the checksum.
 
-`handyz model pull <id>[:quant]` uses `std.http.Client` (TLS from `std.crypto.tls`, system root certificates) and follows redirects. It resumes a `.partial` file with a Range request, hashes as it writes with `std.crypto.hash.sha2.Sha256`, then fsyncs and renames. A checksum mismatch deletes the partial file. The model's license is printed on first download because CC-BY-4.0 requires attribution. When the menu asks for a model that isn't installed, the daemon runs `handyz model pull` as a child and reports progress through `status`. `model list`, `model use`, `model rm` and `model verify` round out the command.
+`murr model pull <id>[:quant]` uses `std.http.Client` (TLS from `std.crypto.tls`, system root certificates) and follows redirects. It resumes a `.partial` file with a Range request, hashes as it writes with `std.crypto.hash.sha2.Sha256`, then fsyncs and renames. A checksum mismatch deletes the partial file. The model's license is printed on first download because CC-BY-4.0 requires attribution. When the menu asks for a model that isn't installed, the daemon runs `murr model pull` as a child and reports progress through `status`. `model list`, `model use`, `model rm` and `model verify` round out the command.
 
 ### 4.6 Text output
 
@@ -335,7 +334,7 @@ On Linux, `platform/linux/session.zig` picks backends at runtime from `XDG_SESSI
 | GNOME | Clipboard portal inside the RemoteDesktop session (to verify in v0.9) | RemoteDesktop portal with libei |
 | Any, opt-in | n/a | `/dev/uinput` (needs the `input` group or a udev rule) |
 
-The RemoteDesktop portal session asks for the keyboard device type with `persist_mode = 2`, and the restore token is saved to `$XDG_STATE_HOME/handyz/portal-token`, so the approval dialog appears once. Both `CLIPBOARD` and `PRIMARY` are set where the protocol allows, as Handy does.
+The RemoteDesktop portal session asks for the keyboard device type with `persist_mode = 2`, and the restore token is saved to `$XDG_STATE_HOME/murr/portal-token`, so the approval dialog appears once. Both `CLIPBOARD` and `PRIMARY` are set where the protocol allows, as Handy does.
 
 ### 4.7 Hotkeys
 
@@ -354,14 +353,14 @@ Chords use one grammar on both platforms: modifiers `ctrl`, `option` (alias `alt
 macOS backends:
 
 - `carbon`, the default for chords: `RegisterEventHotKey` with an event handler for `kEventHotKeyPressed` and `kEventHotKeyReleased`, which gives the key-up needed for hold-to-talk. It needs no permission and keeps working while Secure Event Input is on (in password fields, for example), where event taps stop receiving keys (Handy #1578). macOS 15 rejects Carbon hotkeys whose only modifiers are Option or Option+Shift with error -9868 ([Apple forum thread 763878](https://developer.apple.com/forums/thread/763878)). Apple reported this relaxed in 15.2, but later reports say it still fails intermittently, so config validation requires Ctrl or Cmd in Carbon chords and explains why.
-- `eventtap`, for modifier-only keys: a listen-only `CGEventTapCreate` (`kCGEventTapOptionListenOnly`) on `kCGEventFlagsChanged`. It needs Input Monitoring, checked with `CGPreflightListenEventAccess` and requested with `CGRequestListenEventAccess`. For `fn`, the tap matches keycode `kVK_Function` (0x3F) together with `kCGEventFlagMaskSecondaryFn`. Only Apple keyboards send it, and a listen-only tap cannot stop the Globe action, so the docs tell fn users to set "Press 🌐 key to" Do Nothing. The tap re-enables itself on `kCGEventTapDisabledByTimeout`. handyz never creates an active tap, because revoking Accessibility while an active tap runs can freeze input (Handy #1281).
+- `eventtap`, for modifier-only keys: a listen-only `CGEventTapCreate` (`kCGEventTapOptionListenOnly`) on `kCGEventFlagsChanged`. It needs Input Monitoring, checked with `CGPreflightListenEventAccess` and requested with `CGRequestListenEventAccess`. For `fn`, the tap matches keycode `kVK_Function` (0x3F) together with `kCGEventFlagMaskSecondaryFn`. Only Apple keyboards send it, and a listen-only tap cannot stop the Globe action, so the docs tell fn users to set "Press 🌐 key to" Do Nothing. The tap re-enables itself on `kCGEventTapDisabledByTimeout`. murr never creates an active tap, because revoking Accessibility while an active tap runs can freeze input (Handy #1281).
 
 Linux backends:
 
 - `portal`: `org.freedesktop.portal.GlobalShortcuts` version 2. The daemon calls `CreateSession` and `BindShortcuts` with a preferred trigger; `Activated` becomes press and `Deactivated` becomes release. Available on GNOME 48 or later, KDE and Hyprland. It is not yet verified that `Deactivated` always means key release on GNOME and KDE. If it doesn't, hold mode is unavailable there, the mode falls back to toggle, and `doctor` says so.
 - `x11`: `XGrabKey` on the root window for the chord, once for every combination of the lock modifiers (Num Lock, Caps Lock), plus `XkbSetDetectableAutoRepeat`.
 - `evdev`: reads `/dev/input/event*`. It needs the `input` group, which grants the same access a keylogger has, so it is opt-in only.
-- `none`: the compositor binds commands. For sway: `bindsym --no-repeat Ctrl+Alt+space exec handyz start` and `bindsym --release Ctrl+Alt+space exec handyz stop`.
+- `none`: the compositor binds commands. For sway: `bindsym --no-repeat Ctrl+Alt+space exec murr start` and `bindsym --release Ctrl+Alt+space exec murr stop`.
 
 ### 4.8 User interface
 
@@ -424,7 +423,7 @@ On Linux the tray implements `org.kde.StatusNotifierItem` with `IconPixmap` (32�
 
 Three cues (start, stop, error) are synthesized at startup as 16-bit PCM: two rising 60 ms sine tones, two falling tones, and two low tones, about 10 KB in total. They play through an AudioQueue output on macOS and `pa_simple` playback on Linux. Options are `feedback.sounds`, `feedback.volume`, and `feedback.sound_dir` for custom WAV files.
 
-`handyz status --follow` prints one JSON object per line on every change:
+`murr status --follow` prints one JSON object per line on every change:
 
 ```json
 {"state":"recording","since":"2026-12-18T10:21:07.412Z","model":"whisper-small:Q8_0","engine":"ready","level":0.42}
@@ -445,14 +444,14 @@ After a `result`, the text goes through these steps in order:
 
 Each post-processing step reads the text on stdin and writes the new text to stdout. If a step fails or times out, the text from before that step is used, the error cue plays and history records the failure. A failed step never loses the transcript.
 
-- `command` steps run an argv array without a shell, with `HANDYZ_LANGUAGE`, `HANDYZ_MODEL` and `HANDYZ_APP` (the frontmost app's bundle ID or `WM_CLASS`) in the environment. The default timeout is 30 s, matching Handy's transcription hook.
-- `llm` steps run `handyz _llm --profile <name>` as a child. Two request formats are supported: `openai` (`POST {base_url}/chat/completions`) and `anthropic` (`POST {base_url}/v1/messages`). Any OpenAI-compatible server works, for example Ollama, LM Studio, OpenRouter or Groq. The API key comes from `api_key_env` or `api_key_command` (for example `["security", "find-generic-password", "-s", "handyz-llm", "-w"]`) and is never written to config, logs or history. The prompt template accepts `{{text}}`, `{{language}}` and `{{app}}`.
+- `command` steps run an argv array without a shell, with `MURR_LANGUAGE`, `MURR_MODEL` and `MURR_APP` (the frontmost app's bundle ID or `WM_CLASS`) in the environment. The default timeout is 30 s, matching Handy's transcription hook.
+- `llm` steps run `murr _llm --profile <name>` as a child. Two request formats are supported: `openai` (`POST {base_url}/chat/completions`) and `anthropic` (`POST {base_url}/v1/messages`). Any OpenAI-compatible server works, for example Ollama, LM Studio, OpenRouter or Groq. The API key comes from `api_key_env` or `api_key_command` (for example `["security", "find-generic-password", "-s", "murr-llm", "-w"]`) and is never written to config, logs or history. The prompt template accepts `{{text}}`, `{{language}}` and `{{app}}`.
 
 Translation sets `task = "translate"` in `begin`. It is accepted only for models whose capabilities include translate (Whisper and Canary). For other models the menu item is disabled and config validation reports an error.
 
 ### 4.11 History
 
-`$XDG_STATE_HOME/handyz/history.jsonl`, mode 0600, holds one record per job:
+`$XDG_STATE_HOME/murr/history.jsonl`, mode 0600, holds one record per job:
 
 ```json
 {"v":1,"id":"0d2f8a1c9b3e4f05","ts":"2026-12-18T10:21:07.412Z","audio_ms":5320,"speech_ms":4710,
@@ -465,11 +464,11 @@ Translation sets `task = "translate"` in `begin`. It is accepted only for models
 - `history.max_entries` defaults to 1000; 0 disables history. When the file reaches twice the limit, it is rewritten to the newest `max_entries` records (temp file, then rename).
 - `history.save_audio` defaults to false. When true, each record gets `audio/<id>.wav`, pruned along with its record.
 - Jobs that returned `no_speech` are not recorded.
-- Read history with `handyz last [--raw]`, `handyz history [-n 20] [--json]`, or the "Copy last transcript" menu item.
+- Read history with `murr last [--raw]`, `murr history [-n 20] [--json]`, or the "Copy last transcript" menu item.
 
 ### 4.12 IPC and CLI
 
-The socket is `$XDG_RUNTIME_DIR/handyz/sock` on Linux. On macOS it is `<user temp dir>/handyz/sock`, where the directory comes from `confstr(_CS_DARWIN_USER_TEMP_DIR)` so the app and a terminal agree even if `$TMPDIR` differs. The directory is 0700 and the socket 0600, and the daemon checks the peer UID (`SO_PEERCRED` on Linux, `getpeereid` on macOS) and closes connections from other users. The daemon takes `flock` on `<dir>/lock` to stay single-instance. If connecting fails and the lock is free, the stale socket is removed.
+The socket is `$XDG_RUNTIME_DIR/murr/sock` on Linux. On macOS it is `<user temp dir>/murr/sock`, where the directory comes from `confstr(_CS_DARWIN_USER_TEMP_DIR)` so the app and a terminal agree even if `$TMPDIR` differs. The directory is 0700 and the socket 0600, and the daemon checks the peer UID (`SO_PEERCRED` on Linux, `getpeereid` on macOS) and closes connections from other users. The daemon takes `flock` on `<dir>/lock` to stay single-instance. If connecting fails and the lock is free, the stale socket is removed.
 
 The protocol is newline-delimited JSON, UTF-8, at most 64 KiB per line. On connect the server sends `{"hello":{"proto":1,"version":"0.2.0"}}`. Requests and replies look like this:
 
@@ -499,37 +498,37 @@ Error codes come from one table in `src/errors.zig` that IPC, logs and `doctor` 
 CLI commands and exit codes:
 
 ```
-handyz start [--post] | stop | toggle [--post] | cancel
-handyz status [--follow] [--json] [--no-level]
-handyz last [--raw] | history [-n N] [--json]
-handyz once [--language xx] [--translate]       standalone: record until silence, print text
-handyz transcribe <file.wav> [--model id]       standalone: transcribe a file, print text
-handyz model list | pull <id>[:quant] | use <id> | rm <id> | verify
-handyz config show | edit | path | set <key> <value>
-handyz reload | doctor | version
-handyz -h | --help
-handyz daemon [--foreground]
-handyz service install | uninstall              login item (macOS) or systemd user unit (Linux)
+murr start [--post] | stop | toggle [--post] | cancel
+murr status [--follow] [--json] [--no-level]
+murr last [--raw] | history [-n N] [--json]
+murr once [--language xx] [--translate]         standalone: record until silence, print text
+murr transcribe <file.wav> [--model id]         standalone: transcribe a file, print text
+murr model list | pull <id>[:quant] | use <id> | rm <id> | verify
+murr config show | edit | path | set <key> <value>
+murr reload | doctor | version
+murr -h | --help
+murr daemon [--foreground]
+murr service install | uninstall                login item (macOS) or systemd user unit (Linux)
 
 exit codes: 0 ok, 1 error, 2 usage, 3 daemon not running, 4 permission missing
 ```
 
 `once` and `transcribe` run without the daemon, each spawning its own worker. `once` stops after `vad.once_silence_ms` (default 1200) of silence following speech, or on Ctrl-C. On macOS it records with the terminal's microphone permission, because TCC charges access to the responsible process, which is the terminal.
 
-When the daemon is not running, commands that need it start it. On macOS they run `open -g -b <bundle-id>` through LaunchServices, so the app, not the terminal, is the responsible process for TCC; a symlinked binary run from a terminal is attributed to the terminal (Apple DTS, forum thread 731504). On Linux they run `systemctl --user start handyz` if the unit is installed, and otherwise spawn `handyz daemon` detached with `setsid`.
+When the daemon is not running, commands that need it start it. On macOS they run `open -g -b <bundle-id>` through LaunchServices, so the app, not the terminal, is the responsible process for TCC; a symlinked binary run from a terminal is attributed to the terminal (Apple DTS, forum thread 731504). On Linux they run `systemctl --user start murr` if the unit is installed, and otherwise spawn `murr daemon` detached with `setsid`.
 
 ### 4.13 Configuration
 
-The file is `$XDG_CONFIG_HOME/handyz/config.toml` (default `~/.config/handyz/config.toml` on both platforms). sam701/zig-toml parses it into the `Config` struct in `src/config/schema.zig`, which holds every key and default in one place. A missing file means all defaults.
+The file is `$XDG_CONFIG_HOME/murr/config.toml` (default `~/.config/murr/config.toml` on both platforms). sam701/zig-toml parses it into the `Config` struct in `src/config/schema.zig`, which holds every key and default in one place. A missing file means all defaults.
 
 Settings are layered from lowest to highest priority:
 
 1. Built-in defaults from `schema.zig`.
 2. `config.toml`, written by the user.
-3. `$XDG_STATE_HOME/handyz/overrides.toml`, written only by the menu and `config set`.
+3. `$XDG_STATE_HOME/murr/overrides.toml`, written only by the menu and `config set`.
 4. Flags on the current CLI command.
 
-The overrides file exists so the program never rewrites the user's commented file. On reload, if a key's value in `config.toml` changed since the last load, the override for that key is dropped, so the most recent edit wins. `handyz config show` prints each effective value and where it came from.
+The overrides file exists so the program never rewrites the user's commented file. On reload, if a key's value in `config.toml` changed since the last load, the override for that key is dropped, so the most recent edit wins. `murr config show` prints each effective value and where it came from.
 
 - Unknown keys produce a warning, also listed by `doctor`.
 - A type or validation error rejects the reload: the previous config stays active, the error cue plays and the log names the file and line.
@@ -646,11 +645,11 @@ level = "info"                # "debug" also logs transcript text
 
 ### 4.15 Logging and diagnostics
 
-The log is `$XDG_STATE_HOME/handyz/daemon.log`, rotated at 1 MiB with two files kept, and the worker's stderr is merged in with an `[engine]` prefix. Each line has a timestamp, level, module, message and `key=value` fields. Transcript text appears only at `debug` level.
+The log is `$XDG_STATE_HOME/murr/daemon.log`, rotated at 1 MiB with two files kept, and the worker's stderr is merged in with an `[engine]` prefix. Each line has a timestamp, level, module, message and `key=value` fields. Transcript text appears only at `debug` level.
 
-`handyz doctor` prints a checklist:
+`murr doctor` prints a checklist:
 
-- Versions of handyz, transcribe.cpp and each protocol.
+- Versions of murr, transcribe.cpp and each protocol.
 - Paths in use, and config warnings.
 - On macOS, the Microphone, Accessibility and Input Monitoring status.
 - On Linux, the session type, the backends detected and the fallback chain for each.
@@ -672,7 +671,7 @@ The log is `$XDG_STATE_HOME/handyz/daemon.log`, rotated at 1 MiB with two files 
 ## 6. Repository layout
 
 ```
-handyz/
+murr/
   build.zig                    build graph: daemon, engine, ui, tests, bench, bundle, dist
   build.zig.zon                version, minimum_zig_version = "0.17.1", pinned dependencies
   build/
@@ -700,7 +699,7 @@ handyz/
       history.zig              JSONL append, compaction, queries
       feedback.zig             cue synthesis and playback, status events
       ipc_server.zig           listener, connections, dispatch, subscriptions
-    engine/                    compiled into handyz-engine only
+    engine/                    compiled into murr-engine only
       main.zig                 fd setup, reader and compute threads
       worker.zig               message handling, transcribe.cpp calls
       c.zig                    hand-written externs for transcribe.h and transcribe/vad.h
@@ -717,7 +716,7 @@ handyz/
       catalog.zig              lookup and paths
       pull.zig                 download, resume, SHA-256, rename
     llm/
-      client.zig               `handyz _llm`: openai and anthropic formats over std.http
+      client.zig               `murr _llm`: openai and anthropic formats over std.http
     audio/
       capture.zig              interface and file backend
       ring.zig                 SPSC ring
@@ -764,9 +763,9 @@ handyz/
     uimeasure/uimeasure.m      UI skeleton from docs/benchmarks.md
     budgets.json               thresholds checked in CI
   packaging/
-    macos/                     Info.plist, handyz.entitlements, engine.entitlements
-    linux/                     handyz.service, handyz.desktop
-    homebrew/handyz.rb         cask template for the tap
+    macos/                     Info.plist, murr.entitlements, engine.entitlements
+    linux/                     murr.service, murr.desktop
+    homebrew/murr.rb           cask template for the tap
   contrib/                     waybar, sketchybar, tmux, sway, Hyprland, skhd snippets
   .github/workflows/           ci.yml: format, build and test on macOS and Linux for each pull request; bench.yml from v0.5
   docs/
@@ -793,13 +792,13 @@ Conventions:
 ### 7.1 Steps and options
 
 ```
-zig build                    handyz and handyz-engine (and the UI layer on macOS)
+zig build                    murr and murr-engine (and the UI layer on macOS)
 zig build test               unit and integration tests; no models needed
 zig build test-engine        golden transcription tests; downloads models to the cache
 zig build bench              footprint and latency report as JSON
 zig build check-upstream     fails if transcribe.cpp or ggml source lists changed
 zig build check-boundaries   fails if the daemon reaches engine code or links inference symbols
-zig build app                macOS: zig-out/handyz.app
+zig build app                macOS: zig-out/murr.app
 zig build dist               release archives
 
 -Dtest-filter='name'         run only tests whose name matches
@@ -811,7 +810,7 @@ zig build dist               release archives
 -Dmacos-sdk=/path            overrides the xcrun lookup
 ```
 
-`zig build check-boundaries` enforces the process split ([RULES.md](RULES.md) R1.3). It fails if any file reachable from the daemon's root module imports `src/engine/`, or if the symbol table of the built `handyz` executable contains `ggml_` or `transcribe_` symbols or a C++ runtime.
+`zig build check-boundaries` enforces the process split ([RULES.md](RULES.md) R1.3). It fails if any file reachable from the daemon's root module imports `src/engine/`, or if the symbol table of the built `murr` executable contains `ggml_` or `transcribe_` symbols or a C++ runtime.
 
 ### 7.2 Toolchain and targets
 
@@ -851,33 +850,33 @@ Vulkan is not built before 1.0.
 ### 8.1 macOS
 
 ```
-handyz.app/Contents/
+murr.app/Contents/
   Info.plist            CFBundleIdentifier from brand.zig, LSUIElement = true,
                         LSMinimumSystemVersion = 15.0, NSMicrophoneUsageDescription
-  MacOS/handyz          daemon and CLI; hardened runtime; com.apple.security.device.audio-input
-  MacOS/handyz-engine   worker; hardened runtime; no entitlements
+  MacOS/murr            daemon and CLI; hardened runtime; com.apple.security.device.audio-input
+  MacOS/murr-engine     worker; hardened runtime; no entitlements
   Resources/AppIcon.icns
 ```
 
-- Signing goes inside out: `handyz-engine`, then `handyz`, then the bundle. Each step uses `codesign --options runtime --timestamp` with the Developer ID Application certificate. Then `xcrun notarytool submit --wait` and `xcrun stapler staple`. Every release uses the same certificate and bundle ID, which keeps TCC grants across updates.
-- Install: a Homebrew cask in our own tap, with `binary "#{appdir}/handyz.app/Contents/MacOS/handyz"` putting the CLI on the PATH, plus a notarized zip on the release page. Homebrew 5 deprecated unsigned casks and disables casks that fail Gatekeeper from September 2026, so the cask is published only from v0.3, once signing works.
+- Signing goes inside out: `murr-engine`, then `murr`, then the bundle. Each step uses `codesign --options runtime --timestamp` with the Developer ID Application certificate. Then `xcrun notarytool submit --wait` and `xcrun stapler staple`. Every release uses the same certificate and bundle ID, which keeps TCC grants across updates.
+- Install: a Homebrew cask in our own tap, with `binary "#{appdir}/murr.app/Contents/MacOS/murr"` putting the CLI on the PATH, plus a notarized zip on the release page. Homebrew 5 deprecated unsigned casks and disables casks that fail Gatekeeper from September 2026, so the cask is published only from v0.3, once signing works.
 - Launch at login: the menu item calls `SMAppService.mainApp` register or unregister. The app is the daemon, so no separate LaunchAgent plist is needed.
 - Updates: `brew upgrade` replaces the bundle at the same path with the same bundle ID and signature. The release checklist installs version N, grants the permissions, upgrades to N+1, then checks that `AXIsProcessTrusted()` is true and that the microphone is still authorized without a prompt.
-- Development: sign dev builds with a self-signed code-signing certificate from Keychain Access (`-Dsign-identity="handyz dev"`), so grants survive rebuilds. Zig's default ad-hoc signature changes with every build, which resets the grants.
+- Development: sign dev builds with a self-signed code-signing certificate from Keychain Access (`-Dsign-identity="murr dev"`), so grants survive rebuilds. Zig's default ad-hoc signature changes with every build, which resets the grants.
 
 ### 8.2 Linux
 
 ```
-handyz-<version>-<arch>-linux.tar.gz
-  bin/handyz
-  libexec/handyz/handyz-engine          x86_64 also has handyz-engine-v3
-  share/systemd/user/handyz.service
-  share/applications/handyz.desktop
-  share/doc/handyz/LICENSE, THIRD-PARTY-LICENSES.md
+murr-<version>-<arch>-linux.tar.gz
+  bin/murr
+  libexec/murr/murr-engine              x86_64 also has murr-engine-v3
+  share/systemd/user/murr.service
+  share/applications/murr.desktop
+  share/doc/murr/LICENSE, THIRD-PARTY-LICENSES.md
 ```
 
 - The binaries need glibc 2.31 or newer and nothing else at load time ([7.4](#74-platform-libraries)).
-- `handyz service install` writes a systemd user unit (`ExecStart=<path>/handyz daemon`, `Restart=on-failure`), or an XDG autostart entry on systems without systemd.
+- `murr service install` writes a systemd user unit (`ExecStart=<path>/murr daemon`, `Restart=on-failure`), or an XDG autostart entry on systems without systemd.
 - `flake.nix` exposes `packages.<system>.default`, built with Zig 0.17.1, and a dev shell. The wrapper sets the library path so the `dlopen` libraries resolve from the Nix store.
 
 ## 9. Performance budgets
@@ -896,7 +895,7 @@ Measurement method:
 | Daemon idle wakeups from our code | 0 per minute | v0.2 | v0.5 |
 | Daemon binary, ReleaseSmall, stripped, macOS arm64 | ≤ 3 MB | v0.2 | v0.5 |
 | Engine binary, default families | Baseline from v0.1; growth over 256 KiB fails | v0.1 | v0.5 |
-| `handyz status` round trip | ≤ 5 ms mean | v0.2 | v0.5 (Linux CI) |
+| `murr status` round trip | ≤ 5 ms mean | v0.2 | v0.5 (Linux CI) |
 | Hotkey press to mic capturing | ≤ 150 ms | v0.2 | Checked manually |
 | Release to text injected, warm worker, 5 s clip, default model, M1 | ≤ 500 ms | v0.2 | v0.5 (macOS CI) |
 | Extra latency with no worker running (model in page cache) | ≤ 300 ms | v0.2 | v0.5 |
@@ -925,7 +924,7 @@ Unit tests run with `zig build test` on both platforms and need no models:
 
 Integration tests run on both platforms without models. `tests/e2e.zig` starts the daemon with `tests/fake_engine.zig` (which returns text derived from its input and can crash, hang or delay on command), the `file:` audio backend and `output.method = "none"`. It drives the daemon over the real socket: start, stop, cancel, queued jobs, crash retry, the hang watchdog, idle unload and reload.
 
-Engine golden tests (`zig build test-engine`, with models cached in CI) run each clip in `tests/fixtures/` through `handyz-engine` for every enabled family and require normalized WER under a per-clip threshold. A silence clip must return `no_speech`, and a non-English clip with `task = "translate"` on Whisper must return English.
+Engine golden tests (`zig build test-engine`, with models cached in CI) run each clip in `tests/fixtures/` through `murr-engine` for every enabled family and require normalized WER under a per-clip threshold. A silence clip must return `no_speech`, and a non-English clip with `task = "translate"` on Whisper must return English.
 
 `abi_test.zig` checks struct layout against transcribe.cpp ([4.4](#44-engine-worker-and-protocol)).
 
@@ -958,9 +957,9 @@ After v0.5, the two branches are independent and can proceed in parallel.
 ### v0.1.0 "hear" (macOS, CLI only)
 
 - `build.zig` compiles transcribe.cpp and ggml with the CPU and Metal backends and the `whisper` and `silero_vad` families, plus `check-upstream`.
-- `handyz-engine` with the engine protocol, `c.zig` and the ABI test.
-- `handyz once` and `handyz transcribe` with AudioQueue capture.
-- Catalog entries for `whisper-base.en`, `whisper-small` and `silero-vad-v6.2`, and `handyz model pull` with SHA-256 checks.
+- `murr-engine` with the engine protocol, `c.zig` and the ABI test.
+- `murr once` and `murr transcribe` with AudioQueue capture.
+- Catalog entries for `whisper-base.en`, `whisper-small` and `silero-vad-v6.2`, and `murr model pull` with SHA-256 checks.
 - `bench/` measures engine binary size, loaded engine footprint excluding mapped weights, spawn-to-loaded time with a warm page cache, a cold page cache and the first-ever Metal shader compile, and latency for the fixture clips.
 
 Exit criteria: fixture clips pass their WER thresholds on Metal and CPU; AudioQueue's 16 kHz conversion matches a reference resampler on WER; all numbers are recorded in `docs/benchmarks.md`.
@@ -974,7 +973,7 @@ Exit criteria: fixture clips pass their WER thresholds on Metal and CPU; AudioQu
 - Text replacements, history, sounds, `status --follow`, `doctor`, logging.
 - The benchmark harness, with CI budgets in warning mode.
 
-Exit criteria: usable all day through a skhd or Hammerspoon binding to `handyz start` and `handyz stop`; idle footprint and wakeups measured; the crash and hang tests pass with the fake engine; Carbon hotkeys checked for whether they work without `NSApplication` (this decides what the headless build offers).
+Exit criteria: usable all day through a skhd or Hammerspoon binding to `murr start` and `murr stop`; idle footprint and wakeups measured; the crash and hang tests pass with the fake engine; Carbon hotkeys checked for whether they work without `NSApplication` (this decides what the headless build offers).
 
 ### v0.3.0 "app"
 
@@ -1011,7 +1010,7 @@ Exit criteria: switching models from the menu works without restarting the daemo
 ### v0.7.0 "post"
 
 - Post-processing pipeline with `command` and `llm` steps, profiles, the post chord and `--post`.
-- `handyz _llm` with the `openai` and `anthropic` formats, key lookup through `api_key_env` and `api_key_command`, timeouts and fallback.
+- `murr _llm` with the `openai` and `anthropic` formats, key lookup through `api_key_env` and `api_key_command`, timeouts and fallback.
 
 Exit criteria: tested against a local Ollama server and one hosted provider; a failing or timed-out step never loses text.
 
@@ -1074,13 +1073,13 @@ Exit criteria: GNOME and KDE on Wayland pass the checklist, including hold-to-ta
 
 ## 14. Name
 
-`handyz` is a working name. Handy's README says: "Handy is open-source software, but the Handy name, logo, icon, and brand assets are not open-source. Unofficial forks, rewrites, and redistributions must use their own branding and must not imply endorsement or affiliation."
+The project is named murr, a short form of "murmur". `handyz` was its working name until 2026-12-18. Handy's README says: "Handy is open-source software, but the Handy name, logo, icon, and brand assets are not open-source. Unofficial forks, rewrites, and redistributions must use their own branding and must not imply endorsement or affiliation."
 
-The project gets its own name, bundle ID and icon before the repository goes public or any tag is published. Binary names, the bundle ID, directory names and the socket path all come from `src/brand.zig` and `build.zig.zon`, so the rename touches those two files plus the docs.
+Binary names, directory names and the socket path come from `src/brand.zig`, and the package name from `build.zig.zon`. The bundle ID and the icon arrive with the app bundle in v0.3, before any tag is published.
 
 ## 15. Credits
 
-handyz exists because of [Handy](https://github.com/cjpais/Handy) by CJ Pais and its contributors (MIT). Handy defined the workflow, showed that local dictation can be fast and accurate, and worked through most of the hard problems first. Parts of this design taken from Handy:
+murr exists because of [Handy](https://github.com/cjpais/Handy) by CJ Pais and its contributors (MIT). Handy defined the workflow, showed that local dictation can be fast and accurate, and worked through most of the hard problems first. Parts of this design taken from Handy:
 
 - Press a key, speak, get pasted text, with audio that never leaves the machine.
 - Hold-or-toggle activation with a 300 ms threshold.
@@ -1093,7 +1092,7 @@ handyz exists because of [Handy](https://github.com/cjpais/Handy) by CJ Pais and
 - The transcription hook, which pipes text through a user command before pasting.
 - Handy's troubleshooting docs and issue tracker, which document the Wayland, macOS permission and overlay focus problems this design plans for.
 
-Code ported from Handy keeps its MIT copyright notice in the file header and is listed in `THIRD-PARTY-LICENSES.md`. handyz is an independent project and is not affiliated with or endorsed by Handy.
+Code ported from Handy keeps its MIT copyright notice in the file header and is listed in `THIRD-PARTY-LICENSES.md`. murr is an independent project and is not affiliated with or endorsed by Handy.
 
 Other projects this depends on or learned from:
 

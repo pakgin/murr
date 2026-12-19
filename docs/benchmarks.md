@@ -29,7 +29,7 @@ Open questions about this measurement:
 - A second `handy` process appeared (PID 30087 at 57.9 MB in Activity Monitor, then PID 30128 at 78 MB under `footprint`). It shares no memory with the WebKit helpers. It may be a separate instance, or a tray-only instance without a webview; if it is a separate instance, the total is about 333 MB. Check with `ps -o pid,ppid,etime,command -p <pid>`. Since Handy 0.10 runs inference in a `--transcribe-worker` child process, it may also be that worker.
 - Not yet measured: Handy with its window closed to the tray (the webview may be destroyed, which would change the 70% figure for typical use), and Handy with a model loaded.
 
-These numbers are context for why handyz avoids a webview. Any published comparison has to use the same model on the same machine, measured by the same harness.
+These numbers are context for why murr avoids a webview. Any published comparison has to use the same model on the same machine, measured by the same harness.
 
 ## Native UI skeleton (`bench/uimeasure/uimeasure.m`)
 
@@ -56,7 +56,7 @@ What this means for the design:
 | Milestone | Measurement |
 | --- | --- |
 | v0.1 | Engine binary size; loaded engine footprint excluding mapped weights; spawn-to-loaded time (warm page cache, cold page cache, first-ever Metal shader compile); transcription latency for the fixture clips on Metal and CPU |
-| v0.2 | Headless daemon idle footprint and wakeups; daemon binary size; `handyz status` round trip; press-to-mic latency; release-to-inject latency, warm and with no worker running |
+| v0.2 | Headless daemon idle footprint and wakeups; daemon binary size; `murr status` round trip; press-to-mic latency; release-to-inject latency, warm and with no worker running |
 | v0.3 | UI-build idle footprint; status item cost with a text title or a drawn template image |
 | v0.6 | WER, latency and loaded footprint for each catalog model, used to pick the default |
 | v0.8 | The v0.2 set on Linux (X11 and sway) |

@@ -69,4 +69,4 @@ jobs:
         run: zig build test --summary all
 
       - name: Run
-        run: ./zig-out/bin/handyz version
+        run: ./zig-out/bin/murr version
