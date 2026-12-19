@@ -769,7 +769,7 @@ murr/
     linux/                     murr.service, murr.desktop
     homebrew/murr.rb           cask template for the tap
   contrib/                     waybar, sketchybar, tmux, sway, Hyprland, skhd snippets
-  .github/workflows/           ci.yml: format, build and test on macOS and Linux for each pull request; bench.yml from v0.5
+  .github/workflows/           ci.yml: format, build and test on macOS and Linux, and build for aarch64-macos.15.0, for each pull request; bench.yml from v0.5
   docs/
     benchmarks.md
   flake.nix
