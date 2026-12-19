@@ -2,6 +2,7 @@ const std = @import("std");
 const zon = @import("build.zig.zon");
 const brand = @import("src/brand.zig");
 const ggml = @import("build/ggml.zig");
+const macos_sdk = @import("build/macos_sdk.zig");
 const transcribe = @import("build/transcribe.zig");
 
 pub fn build(b: *std.Build) void {
@@ -9,6 +10,7 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const test_filters = b.option([]const []const u8, "test-filter", "Run only tests whose name matches") orelse &.{};
     const families = b.option([]const u8, "families", "transcribe.cpp families compiled into the engine, comma-separated") orelse transcribe.default_families;
+    const macos_sdk_path = b.option([]const u8, "macos-sdk", "macOS SDK directory (default: what xcrun --sdk macosx --show-sdk-path prints)");
 
     const options = b.addOptions();
     options.addOption([]const u8, "version", zon.version);
@@ -41,8 +43,14 @@ pub fn build(b: *std.Build) void {
     });
     // Only the engine links transcribe.cpp and ggml (R1.3).
     const transcribe_cpp = b.dependency("transcribe_cpp", .{});
-    engine.root_module.linkLibrary(transcribe.library(b, transcribe_cpp, target, optimize, families));
-    engine.root_module.linkLibrary(ggml.library(b, transcribe_cpp.path("ggml"), target, optimize));
+    const engine_libraries = [_]*std.Build.Step.Compile{
+        transcribe.library(b, transcribe_cpp, target, optimize, families),
+        ggml.library(b, transcribe_cpp.path("ggml"), target, optimize),
+    };
+    for (engine_libraries) |library| engine.root_module.linkLibrary(library);
+    if (macos_sdk.find(b, target, macos_sdk_path)) |sdk| {
+        for (engine_libraries ++ .{engine}) |compile| macos_sdk.use(b, compile, sdk);
+    }
     b.installArtifact(daemon);
     b.installArtifact(engine);
 

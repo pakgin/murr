@@ -679,7 +679,7 @@ murr/
     transcribe.zig             transcribe.cpp sources and families; runs family_registry.zig
     family_registry.zig        rewrites transcribe-arch.cpp's registry to the -Dfamilies list
     upstream_check.zig         compares our source lists with upstream CMake
-    macos_sdk.zig              xcrun SDK lookup; framework, include and library paths
+    macos_sdk.zig              xcrun SDK lookup; framework and header paths
     bundle.zig                 .app assembly, Info.plist, codesign
   src/
     main.zig                   argv parsing, dispatch to cli or daemon
@@ -817,7 +817,7 @@ zig build dist               release archives
 
 - Zig 0.17.1 is pinned in `.minimum_zig_version`, in CI, and in `mise.toml`. A Zig upgrade is its own pull request.
 - Targets: `aarch64-macos.15.0`, `x86_64-linux-gnu.2.31`, `aarch64-linux-gnu.2.31`.
-- Once the target names a minimum macOS version, Zig stops detecting the SDK and fails with `unable to find system framework`. `build/macos_sdk.zig` runs `xcrun --sdk macosx --show-sdk-path` and adds the framework, include and library paths itself, the same approach jackielii/skhd.zig uses. Xcode is known to work; Command Line Tools alone is not yet verified.
+- Zig detects the SDK only for the native target. Once `-Dtarget` names macOS, with or without a version, linking a framework fails with `unable to find system framework`. `build/macos_sdk.zig` runs `xcrun --sdk macosx --show-sdk-path` for every macOS target, native included, and adds the SDK's framework directory and its `usr/include`, which comes after Zig's own libc headers. This is the same approach jackielii/skhd.zig uses. `-Dmacos-sdk` overrides the lookup. Xcode is known to work; Command Line Tools alone is not yet verified.
 - macOS artifacts are built on macOS runners, because Apple's SDK license limits its use to Apple hardware.
 
 ### 7.3 Engine build
