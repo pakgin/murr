@@ -111,15 +111,16 @@ fn addGroup(b: *std.Build, module: *std.Build.Module, root: std.Build.LazyPath, 
     }
 }
 
-/// transcribe.cpp builds ggml for Apple silicon with `GGML_NATIVE` off: native
-/// tuning on an M2 or newer enables i8mm, ggml then compiles tinyBLAS out, and
-/// CPU inference runs 1.2 to 2.1 times slower (transcribe.cpp issue 194). A CPU
-/// model or features named with `-Dcpu` still win, as `-DGGML_NATIVE=ON` does
-/// there. The engine test on `ggml_cpu_has_matmul_int8` pins this.
+/// On Apple silicon ggml is always built for the baseline CPU, the M1, whatever
+/// `-Dcpu` says. Tuning for an M2 or newer enables i8mm, ggml then compiles
+/// tinyBLAS out, and CPU inference runs 1.2 to 2.1 times slower (transcribe.cpp
+/// issue 194; its CMake turns `GGML_NATIVE` off there). The engine test on
+/// `ggml_cpu_has_matmul_int8` pins this.
 fn cpuTarget(b: *std.Build, target: std.Build.ResolvedTarget) std.Build.ResolvedTarget {
-    const apple_silicon = target.result.cpu.arch == .aarch64 and target.result.os.tag.isDarwin();
-    if (!apple_silicon or !target.query.isNativeCpu()) return target;
+    if (target.result.cpu.arch != .aarch64 or !target.result.os.tag.isDarwin()) return target;
     var query = target.query;
     query.cpu_model = .baseline;
+    query.cpu_features_add = .empty;
+    query.cpu_features_sub = .empty;
     return b.resolveTargetQuery(query);
 }
