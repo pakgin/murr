@@ -27,7 +27,7 @@ The repository holds the design and a build skeleton: `zig build` produces stub 
 
 | Milestone | Scope | Status |
 | --- | --- | --- |
-| v0.1 hear | `build.zig` for transcribe.cpp and ggml, `murr-engine`, `murr once`, `murr transcribe`, `model pull`, engine benchmarks | in progress: transcribe.cpp builds with CPU and Metal |
+| v0.1 hear | `build.zig` for transcribe.cpp and ggml, `murr-engine`, `murr once`, `murr transcribe`, `model pull`, engine benchmarks | in progress: transcribe.cpp builds with CPU and Metal, and `check-upstream` runs in CI |
 | v0.2 daemon | Loop, session, trigger, supervisor, IPC and CLI, config, paste, history, cues, `status --follow`, `doctor` | not started |
 | v0.3 app | Menu bar item, pill, signed and notarized `.app`, Homebrew cask | not started |
 | v0.4 hotkeys | Carbon and event-tap backends | not started |
@@ -193,7 +193,7 @@ Bump the version in `proto/engine.zig`, change both sides in the same commit, an
 
 Each upgrade is its own pull request (R6.7).
 
-- transcribe.cpp: `zig fetch --save` the new tag, run `zig build check-upstream` and fix the source lists in `build/`, run `zig build test` (which includes the ABI test) and `zig build test-engine`, and compare `zig build bench` before and after.
+- transcribe.cpp: `zig fetch --save` the new tag, run `zig build check-upstream` and fix the source lists in `build/` (a file murr never compiles goes in that build file's `upstream_skipped`, with the reason), run `zig build test` (which includes the ABI test) and `zig build test-engine`, and compare `zig build bench` before and after.
 - Zig: change `build.zig.zon`, `mise.toml`, and CI together, then fix deprecations. Read the release notes first: the standard library and the build system change between minor versions.
 
 ### Adding a model or a family

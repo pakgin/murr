@@ -59,13 +59,20 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(daemon);
     b.installArtifact(engine);
 
+    const upstream_check = b.addRunArtifact(b.addExecutable(.{
+        .name = "upstream_check",
+        .root_module = b.createModule(.{ .root_source_file = b.path("build/upstream_check.zig"), .target = b.graph.host }),
+    }));
+    upstream_check.addDirectoryArg(transcribe_cpp.path(""));
+    b.step("check-upstream", "Fail if transcribe.cpp's or ggml's CMake source lists differ from build/").dependOn(&upstream_check.step);
+
     const test_step = b.step("test", "Run unit and integration tests");
     for ([_]*std.Build.Step.Compile{ daemon, engine }) |exe| {
         const tests = b.addTest(.{ .root_module = exe.root_module, .filters = test_filters });
         test_step.dependOn(&b.addRunArtifact(tests).step);
     }
     // The build helpers run on the host whatever -Dtarget says.
-    for ([_][]const u8{ "build/transcribe.zig", "build/family_registry.zig", "build/metal_embed.zig" }) |path| {
+    for ([_][]const u8{ "build/transcribe.zig", "build/family_registry.zig", "build/metal_embed.zig", "build/upstream_check.zig" }) |path| {
         const tests = b.addTest(.{
             .root_module = b.createModule(.{ .root_source_file = b.path(path), .target = b.graph.host }),
             .filters = test_filters,

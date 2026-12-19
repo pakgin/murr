@@ -769,7 +769,7 @@ murr/
     linux/                     murr.service, murr.desktop
     homebrew/murr.rb           cask template for the tap
   contrib/                     waybar, sketchybar, tmux, sway, Hyprland, skhd snippets
-  .github/workflows/           ci.yml: format, build and test on macOS and Linux, and build for aarch64-macos.15.0, for each pull request; bench.yml from v0.5
+  .github/workflows/           ci.yml: format, build, check-upstream and test on macOS and Linux, and build for aarch64-macos.15.0, for each pull request; bench.yml from v0.5
   docs/
     benchmarks.md
   flake.nix
@@ -798,7 +798,7 @@ zig build                    murr and murr-engine (and the UI layer on macOS)
 zig build test               unit and integration tests; no models needed
 zig build test-engine        golden transcription tests; downloads models to the cache
 zig build bench              footprint and latency report as JSON
-zig build check-upstream     fails if transcribe.cpp or ggml source lists changed
+zig build check-upstream     fails if transcribe.cpp's or ggml's CMake source lists differ from ours
 zig build check-boundaries   fails if the daemon reaches engine code or links inference symbols
 zig build app                macOS: zig-out/murr.app
 zig build dist               release archives
@@ -837,7 +837,7 @@ transcribe.cpp is fetched by tag with a content hash in `build.zig.zon`, and Zig
 
 `src/transcribe-arch.cpp` lists every family in one static array and has no build-time selection. `build/family_registry.zig`, which `build/transcribe.zig` builds and runs as a build step, rewrites that array to list only the families in `-Dfamilies`. The other families' extern declarations stay: a declaration nothing uses links nothing. We will propose a `TRANSCRIBE_FAMILIES` CMake option upstream; if it lands, the generator goes away.
 
-`zig build check-upstream` parses transcribe.cpp's `src/CMakeLists.txt` and ggml's CMake source lists, and fails if a file was added or removed that our build files don't account for. CI runs it on every dependency bump, and a weekly job compares engine output from our build with output from an upstream CMake build.
+`zig build check-upstream` runs `build/upstream_check.zig`, which reads transcribe.cpp's `src/CMakeLists.txt` and ggml's `src/CMakeLists.txt`, `src/ggml-cpu/CMakeLists.txt` and `src/ggml-metal/CMakeLists.txt`. It fails, naming the path, when CMake lists a source file that `build/transcribe.zig` or `build/ggml.zig` neither compiles nor skips, or no longer lists one they compile or skip. Each build file exports `upstream_compiled`, every file it compiles for some target and option; `build/ggml.zig` also exports `upstream_skipped`, the files CMake lists that murr never compiles (CPU architectures it doesn't target, SpacemiT and KleidiAI), each with its reason. Headers, glob patterns and paths CMake computes from variables are not compared. CI runs it on every pull request, and a weekly job compares engine output from our build with output from an upstream CMake build.
 
 On x86_64 Linux, ggml picks SIMD instructions at compile time, so `dist` builds two engines: an `x86_64_v2` baseline and an `x86_64_v3` build (AVX2, FMA, F16C). The supervisor checks CPUID at spawn and runs the best one; Handy had crashes on CPUs without AVX2 (#537). aarch64 Linux uses a single `armv8-a` baseline until benchmarks justify a tuned build.
 
@@ -1056,7 +1056,7 @@ Exit criteria: GNOME and KDE on Wayland pass the checklist, including hold-to-ta
 | Risk | Effect | Mitigation, and when it is resolved |
 | --- | --- | --- |
 | transcribe.cpp is young (0.6; the 0.2 release changed the API) | Upgrades break bindings or the build | Pin the tag; ABI test; `check-upstream`; upgrades only in dedicated pull requests. |
-| Our `build.zig` drifts from upstream CMake | Missing sources or wrong flags | `check-upstream` on every bump; weekly comparison with an upstream CMake build. |
+| Our `build.zig` drifts from upstream CMake | Missing sources or wrong flags | `check-upstream` in CI on every pull request; weekly comparison with an upstream CMake build. |
 | Metal shader embedding in `build.zig` | Metal fails to initialize | Resolved in v0.1. The embedded kernels match CMake's byte for byte, and `zig build test` starts a Metal backend from them. |
 | First-ever Metal shader compile takes seconds | Slow first dictation after install | Measured in v0.1: 4.5 to 5 s on an M5 the first time an engine build runs, then about 15 ms, because macOS caches compiled shaders per binary. Every new engine build pays it once. If it matters, warm up once at first daemon start. |
 | Worker spawn and load latency | Slower first dictation after an idle unload | Overlaps with speech; measured in v0.1 and v0.2; `engine.idle_secs` and `engine.preload` let users trade memory for latency. |

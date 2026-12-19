@@ -97,8 +97,12 @@ const family_sources: std.EnumArray(Family, Sources) = .init(.{
     .whisper = .{ .files = &.{ "model.cpp", "capabilities.cpp", "weights.cpp", "encoder.cpp", "decoder.cpp", "bin_load.cpp", "public.cpp" }, .encoders = &.{.conformer} },
 });
 
-/// src/*.cpp in src/CMakeLists.txt's order, without transcribe-arch.cpp, which
-/// build/family_registry.zig rewrites.
+/// The family registry, which build/family_registry.zig rewrites.
+const registry_file = "transcribe-arch.cpp";
+/// Vendored miniz, the deflate compressor behind Whisper's compression-ratio check.
+const miniz_file = "third_party/miniz/miniz.c";
+
+/// src/*.cpp in src/CMakeLists.txt's order, without `registry_file`.
 const core_files: []const []const u8 = &.{
     "transcribe.cpp",              "transcribe-asr.cpp",          "transcribe-diarize.cpp",
     "transcribe-langid.cpp",       "transcribe-vad.cpp",          "transcribe-turn.cpp",
@@ -109,6 +113,20 @@ const core_files: []const []const u8 = &.{
     "transcribe-flash-policy.cpp", "transcribe-backend.cpp",      "transcribe-load-common.cpp",
     "transcribe-mmap.cpp",         "transcribe-weights-util.cpp", "transcribe-bin-loader.cpp",
     "transcribe-batch-util.cpp",
+};
+
+/// Every src/ file that this build compiles for some `-Dfamilies`, with
+/// `registry_file`, which it compiles rewritten. build/upstream_check.zig
+/// compares the list with src/CMakeLists.txt.
+pub const upstream_compiled: []const []const u8 = blk: {
+    @setEvalBranchQuota(10_000);
+    var files: []const []const u8 = core_files ++ .{ registry_file, miniz_file };
+    for (std.enums.values(Encoder)) |encoder| files = files ++ .{encoder.file()};
+    for (std.enums.values(Family)) |family| {
+        const sources = family_sources.get(family);
+        for (sources.files ++ sources.exact_float_files) |file| files = files ++ .{"arch/" ++ @tagName(family) ++ "/" ++ file};
+    }
+    break :blk files;
 };
 
 /// transcribe.cpp's model loader reads legacy `.bin` files through these
@@ -210,7 +228,7 @@ pub fn library(
     const src = package.path("src");
     ggml.addGroup(b, module, src, .{ .cpp = core_files });
     // miniz is third-party C; CMake silences its warnings.
-    ggml.addGroup(b, module, src, .{ .c = &.{"third_party/miniz/miniz.c"}, .flags = &.{"-w"} });
+    ggml.addGroup(b, module, src, .{ .c = &.{miniz_file}, .flags = &.{"-w"} });
     var encoders: std.EnumSet(Encoder) = .empty;
     var listed = families.iterator();
     while (listed.next()) |family| {
@@ -230,11 +248,11 @@ pub fn library(
             .target = b.graph.host,
         }),
     }));
-    generator.addFileArg(src.path(b, "transcribe-arch.cpp"));
-    const registry = generator.addOutputFileArg("transcribe-arch.cpp");
+    generator.addFileArg(src.path(b, registry_file));
+    const registry = generator.addOutputFileArg(registry_file);
     listed = families.iterator();
     while (listed.next()) |family| generator.addArg(@tagName(family));
-    ggml.addGroup(b, module, registry.dirname(), .{ .cpp = &.{"transcribe-arch.cpp"} });
+    ggml.addGroup(b, module, registry.dirname(), .{ .cpp = &.{registry_file} });
     return lib;
 }
 
