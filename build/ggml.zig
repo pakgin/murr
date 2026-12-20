@@ -1,8 +1,7 @@
-//! ggml from transcribe.cpp's vendored copy, compiled as transcribe.cpp's CMake
-//! build compiles it (ROADMAP.md section 7.3): the `ggml-base`, `ggml`,
-//! `ggml-cpu` and, with `-Dmetal`, `ggml-metal` targets in one static library,
-//! with llamafile's tinyBLAS on, OpenMP off, Accelerate on macOS, and the Metal
-//! kernels embedded.
+//! transcribe.cpp's vendored ggml, built as its CMake builds it (ROADMAP.md
+//! section 7.3): `ggml-base`, `ggml`, `ggml-cpu` and, with `-Dmetal`,
+//! `ggml-metal` in one static library, with llamafile's tinyBLAS on, OpenMP
+//! off, Accelerate on macOS, and the Metal kernels embedded.
 
 const std = @import("std");
 
@@ -11,7 +10,7 @@ const std = @import("std");
 const version = .{ .major = 1, .minor = 1, .patch = 0 };
 const commit = "2ca3266";
 
-/// One CMake target, or part of one: its sources under a root directory and its own flags.
+/// One CMake target, or part of one.
 pub const Group = struct {
     c: []const []const u8 = &.{},
     cpp: []const []const u8 = &.{},
@@ -31,7 +30,7 @@ const registry: Group = .{ .cpp = &.{ "ggml-backend-dl.cpp", "ggml-backend-reg.c
 const registry_flags = [_][]const u8{"-DGGML_USE_CPU"};
 const registry_flags_metal = registry_flags ++ [_][]const u8{"-DGGML_USE_METAL"};
 
-/// `ggml-cpu` in ggml/src/ggml-cpu/CMakeLists.txt. Its groups get `cpu_flags`, or `cpu_flags_accelerate` on macOS.
+/// `ggml-cpu` in ggml/src/ggml-cpu/CMakeLists.txt.
 const cpu: Group = .{
     .c = &.{ "ggml-cpu/ggml-cpu.c", "ggml-cpu/quants.c" },
     .cpp = &.{
@@ -51,8 +50,7 @@ const cpu_flags = [_][]const u8{ "-DGGML_USE_LLAMAFILE", "-DGGML_USE_CPU_REPACK"
 const cpu_flags_accelerate = cpu_flags ++ [_][]const u8{ "-DGGML_USE_ACCELERATE", "-DACCELERATE_NEW_LAPACK", "-DACCELERATE_LAPACK_ILP64" };
 
 /// `ggml-metal` in ggml/src/ggml-metal/CMakeLists.txt, with
-/// `GGML_METAL_EMBED_LIBRARY`, ggml's default when Metal is on. ggml's CMake
-/// doesn't enable Objective-C, so it compiles the `.m` files with the C flags.
+/// `GGML_METAL_EMBED_LIBRARY`, ggml's default when Metal is on.
 const metal: Group = .{
     .cpp = &.{
         "ggml-metal/ggml-metal.cpp",        "ggml-metal/ggml-metal-device.cpp", "ggml-metal/ggml-metal-common.cpp",
@@ -62,9 +60,9 @@ const metal: Group = .{
     .flags = &.{"-DGGML_METAL_EMBED_LIBRARY"},
 };
 
-/// `METALLIB_KERNEL_SOURCES` in ggml/src/ggml-metal/CMakeLists.txt: the kernels
-/// in ggml-metal/kernels/ that build/metal_embed.zig embeds. ggml-metal-device.m
-/// declares a symbol pair for each, so a missing name fails the link.
+/// `METALLIB_KERNEL_SOURCES` in ggml/src/ggml-metal/CMakeLists.txt, which
+/// build/metal_embed.zig embeds. ggml-metal-device.m declares a symbol pair for
+/// each, so a missing name fails the link.
 const metal_kernels = [_][]const u8{
     "fa_aux",      "fa_f16",          "fa_f32",     "fa_q4_0",    "fa_q4_1",     "fa_q5_0",       "fa_q5_1",
     "fa_q8_0",     "fa_tensor",       "fa_vec_f16", "fa_vec_f32", "fa_vec_q4_0", "fa_vec_q4_1",   "fa_vec_q5_0",
@@ -74,8 +72,7 @@ const metal_kernels = [_][]const u8{
     "pool",        "misc",
 };
 
-/// Every ggml/src file that this build compiles for some target and option.
-/// build/upstream_check.zig compares the list with ggml's CMake.
+/// Every ggml/src file some target and option compiles, for build/upstream_check.zig.
 pub const upstream_compiled: []const []const u8 = blk: {
     var files: []const []const u8 = &.{};
     for ([_]Group{ base, registry, cpu, cpu_arm, cpu_x86, metal }) |group| files = files ++ group.c ++ group.cpp ++ group.objc;
@@ -83,7 +80,7 @@ pub const upstream_compiled: []const []const u8 = blk: {
     break :blk files;
 };
 
-/// The ggml/src files ggml's CMake lists that this build never compiles.
+/// The ggml/src files ggml's CMake lists that no target or option compiles.
 pub const upstream_skipped: []const []const u8 = &.{
     // CPU architectures murr doesn't target, with SpacemiT's RISC-V kernels.
     "ggml-cpu/arch/powerpc/quants.c",
@@ -105,8 +102,6 @@ pub const upstream_skipped: []const []const u8 = &.{
     "ggml-cpu/kleidiai/kernels.cpp",
 };
 
-/// Returns the static library. `ggml_dir` is the `ggml/` directory of the
-/// transcribe.cpp package.
 pub fn library(
     b: *std.Build,
     ggml_dir: std.Build.LazyPath,
@@ -188,10 +183,10 @@ pub fn library(
     return lib;
 }
 
-/// Adds the group's sources with the language standards transcribe.cpp's top-level
-/// CMakeLists.txt sets for every target, ggml's included: C11 and C++17, with
-/// `CMAKE_CXX_EXTENSIONS OFF` and CMake's default GNU extensions for C.
-/// Objective-C gets the C standard.
+/// Adds the group's sources with the standards transcribe.cpp's top-level
+/// CMakeLists.txt sets for every target: C11 with CMake's default GNU
+/// extensions, and C++17 with `CMAKE_CXX_EXTENSIONS OFF`. ggml's CMake doesn't
+/// enable Objective-C, so the `.m` files get the C flags.
 pub fn addGroup(b: *std.Build, module: *std.Build.Module, root: std.Build.LazyPath, group: Group) void {
     for ([_]struct { []const []const u8, []const u8 }{
         .{ group.c, "-std=gnu11" },
@@ -208,11 +203,10 @@ pub fn addGroup(b: *std.Build, module: *std.Build.Module, root: std.Build.LazyPa
     }
 }
 
-/// On Apple silicon ggml is always built for the baseline CPU, the M1, whatever
-/// `-Dcpu` says. Tuning for an M2 or newer enables i8mm, ggml then compiles
-/// tinyBLAS out, and CPU inference runs 1.2 to 2.1 times slower (transcribe.cpp
-/// issue 194; its CMake turns `GGML_NATIVE` off there). The engine test on
-/// `ggml_cpu_has_matmul_int8` pins this.
+/// On Apple silicon ggml is always built for the M1 baseline, whatever `-Dcpu`
+/// says: tuning for an M2 or newer enables i8mm, ggml then compiles tinyBLAS
+/// out, and CPU inference runs 1.2 to 2.1 times slower (transcribe.cpp issue
+/// 194). The engine test on `ggml_cpu_has_matmul_int8` pins this.
 fn cpuTarget(b: *std.Build, target: std.Build.ResolvedTarget) std.Build.ResolvedTarget {
     if (target.result.cpu.arch != .aarch64 or !target.result.os.tag.isDarwin()) return target;
     var query = target.query;
