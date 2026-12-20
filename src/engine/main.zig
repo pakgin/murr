@@ -92,7 +92,6 @@ test "engine starts a Metal backend on every Metal device, from the embedded ker
     }
 }
 
-test "engine links transcribe.cpp, whose ABI query sizes only the structs it knows" {
-    try std.testing.expect(c.transcribe_abi_struct_size(.model_load_params) > 0);
-    try std.testing.expectEqual(0, c.transcribe_abi_struct_size(@fromBackingInt(@intCast(1000))));
+test {
+    _ = @import("abi_test.zig");
 }

@@ -116,7 +116,7 @@ Handy 0.10.3 (2026-12-07) is the reference design. Rows marked "same" follow Han
 3. The audio thread writes 16 kHz float frames into a lock-free ring and wakes the loop about every 20 ms. The loop drains the ring, keeps a 16-bit copy of the utterance, computes RMS for the pill and forwards the frames to the worker. The worker reads frames while its model is still loading, so nothing waits on the load.
 4. The worker feeds each frame to the streaming VAD (`transcribe_vad_stream_feed`) and buffers it.
 5. The user releases the key after holding it for more than 300 ms, so `trigger` emits `stop`. `session` closes the microphone and sends `end`.
-6. The worker flushes the VAD, keeps only speech segments with 200 ms of padding, and returns `no_speech` if there are none. Otherwise it calls `transcribe_run` with the language, task and vocabulary, and returns `result`.
+6. The worker runs the VAD over the whole recording, keeps only speech segments with 200 ms of padding, and returns `no_speech` if there are none. Otherwise it calls `transcribe_run` with the language, task and vocabulary, and returns `result`.
 7. `textproc` applies replacements and the trailing space, then the post-processing steps if this job asked for them.
 8. `inject` pastes the text ([4.6](#46-text-output)), `history` appends a record, the stop cue plays, the pill hides and status subscribers receive `idle`.
 9. `supervisor` arms a one-shot idle timer. After `engine.idle_secs` with no job, it sends `shutdown` and the worker exits.
@@ -244,13 +244,14 @@ The engine maps messages to the transcribe.cpp C API like this:
 
 - Startup: `transcribe_log_set` with a callback that filters by level and writes to stderr, then `transcribe_init_backends_default`.
 - `load`: `transcribe_model_load_params_init` and `transcribe_model_load_file` for the STT model and the VAD model, then `transcribe_session_init`, `transcribe_vad_session_init`, and `transcribe_model_get_capabilities`.
-- `begin` and `audio`: `transcribe_vad_stream_feed` per frame; samples are appended to the job buffer.
-- `end`: `transcribe_vad_stream_flush` and `transcribe_vad_get_segment` to collect speech, then `transcribe_run` with `transcribe_run_params` (task, language, vocabulary, prompt). Text comes from `transcribe_full_text`, plus `transcribe_detected_language` and `transcribe_get_timings`. Finally `transcribe_vad_stream_reset`.
+- `begin` and `audio`: `transcribe_vad_stream_feed` per frame; the `vad` messages come from its probabilities (`transcribe_vad_get_result`, `transcribe_vad_probs`). Samples are appended to the job buffer.
+- `end`: `transcribe_vad_run` over the job buffer, with `vad.threshold` and `vad.pad_ms` in `transcribe_vad_params`, and `transcribe_vad_get_segment` to collect speech. The streaming calls return only probabilities, never segments. Then `transcribe_run` with `transcribe_run_params` (task, language, vocabulary, prompt). Text comes from `transcribe_full_text`, plus `transcribe_detected_language` and `transcribe_get_timings`.
+- `cancel`: `transcribe_vad_stream_reset`, which `end` doesn't need because `transcribe_vad_run` ends the stream.
 - `shutdown`: `transcribe_session_free`, `transcribe_vad_session_free`, `transcribe_model_free`, exit 0.
 
 Model weights are memory-mapped from the GGUF file on CPU and Metal, so they are clean file-backed pages that the OS can reclaim and that do not count in macOS `phys_footprint`. A mapped file must never be rewritten in place (the process gets SIGBUS), so downloads always write a new file and rename it over the old one.
 
-Bindings are hand-written `extern` declarations in `src/engine/c.zig` for the 30 or so functions and structs we use. `@cImport` is deprecated since Zig 0.16 and the TranslateC build step since 0.17, and a short hand-written file is easy to review. `src/engine/abi_test.zig` compares `@sizeOf` and `@alignOf` of each mirrored struct against `transcribe_abi_struct_size` and `transcribe_abi_struct_align`, so an ABI change in a transcribe.cpp upgrade fails `zig build test`.
+Bindings are hand-written `extern` declarations in `src/engine/c.zig` for the 60 or so functions and structs we use. `@cImport` is deprecated since Zig 0.16 and the TranslateC build step since 0.17, and a short hand-written file is easy to review. `src/engine/abi_test.zig` compares `@sizeOf` and `@alignOf` of each mirrored struct against `transcribe_abi_struct_size` and `transcribe_abi_struct_align`, and its field names against the C headers, because padding can hide a missing field. It also pins the digest in `include/transcribe.abihash`, which covers prototypes and enum values. An ABI change in a transcribe.cpp upgrade therefore fails `zig build test`.
 
 The daemon knows only the protocol. A different engine would be a different worker binary that speaks it, selected with `engine.path`. There is no in-process engine interface.
 
@@ -705,7 +706,7 @@ murr/
       main.zig                 fd setup, reader and compute threads
       worker.zig               message handling, transcribe.cpp calls
       c.zig                    hand-written externs for transcribe.h, transcribe/vad.h and the ggml calls the engine makes
-      abi_test.zig             struct size and alignment checks
+      abi_test.zig             struct layouts and ABI digest against the transcribe.cpp headers
     proto/
       engine.zig               frame encoding shared by daemon and engine
       ipc.zig                  JSON request, reply and event types
