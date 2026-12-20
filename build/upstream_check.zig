@@ -1,8 +1,8 @@
 //! `zig build check-upstream` (ROADMAP.md section 7.3, R6.7). It fails when
 //! transcribe.cpp's or ggml's CMake names a source file that build/transcribe.zig
 //! or build/ggml.zig neither compiles nor skips, or no longer names one they
-//! compile or skip. Headers, glob patterns, and paths CMake computes such as
-//! `ggml-cpu/arch/${arch}/cpu-feats.cpp`, are not compared. build.zig runs it:
+//! list. Headers, globs, and computed paths such as
+//! `ggml-cpu/arch/${arch}/cpu-feats.cpp` are not compared.
 //!
 //!     upstream_check <transcribe.cpp package>
 
@@ -10,31 +10,28 @@ const std = @import("std");
 const ggml = @import("ggml.zig");
 const transcribe = @import("transcribe.zig");
 
-/// The largest file read. ggml-cpu's CMakeLists.txt, the largest, is about 32 KiB.
+/// ggml-cpu's CMakeLists.txt, the largest, is about 32 KiB.
 const cmake_max_bytes = 1024 * 1024;
 
-/// The extensions of the files CMake compiles. Headers are left out: a header
-/// needs no line in our build.
+/// Headers are left out: a header needs no line in our build.
 const source_extensions = [_][]const u8{ ".c", ".cc", ".cpp", ".cxx", ".m", ".mm", ".metal", ".s", ".S" };
-/// Bytes that mark an argument as a computed path or a glob, or as more than
-/// one path.
+/// Bytes that mark an argument as a computed path, a glob, or several paths.
 const not_in_source = "$*? \t\r\n";
 
 /// A build file and the CMake files whose source lists it mirrors.
 const Mirror = struct {
     build_file: []const u8,
-    /// The package directory that `compiled`, `skipped` and the CMake files'
-    /// paths are relative to.
+    /// The package directory that `compiled`, `skipped` and the CMake paths are
+    /// relative to.
     root: []const u8,
     cmake_files: []const CmakeFile,
     compiled: []const []const u8,
-    /// Files the CMake files name that the build file never compiles.
     skipped: []const []const u8 = &.{},
 };
 
 const CmakeFile = struct {
     path: []const u8,
-    /// The directory, under `Mirror.root`, that the file's own paths start at.
+    /// Where, under `Mirror.root`, the file's own paths start.
     dir: []const u8 = "",
 };
 
@@ -87,9 +84,9 @@ pub fn main(init: std.process.Init) !u8 {
     return @intFromBool(drifted);
 }
 
-/// One message for each file that `mirror` and its CMake files disagree on;
-/// none when they agree. `cmake_texts` holds each of `mirror.cmake_files`, in
-/// order. Everything returned is allocated in `arena`.
+/// One message for each file that `mirror` and its CMake files disagree on.
+/// `cmake_texts` holds each of `mirror.cmake_files`, in order. Everything
+/// returned is allocated in `arena`.
 fn check(arena: std.mem.Allocator, mirror: Mirror, cmake_texts: []const []const u8) error{OutOfMemory}![]const []const u8 {
     var messages: std.ArrayList([]const u8) = .empty;
     var listed: std.ArrayList([]const u8) = .empty;
@@ -123,10 +120,8 @@ fn contains(files: []const []const u8, file: []const u8) bool {
     return false;
 }
 
-/// The source files a CMake file names: its unquoted and quoted arguments
-/// that end in a source extension and hold no whitespace, no `$`, which starts
-/// variable references and generator expressions, and no `*` or `?`, which
-/// make a glob pattern. Comments and bracket arguments are skipped. The
+/// The arguments of a CMake file, quoted or not, that end in a source extension
+/// and hold no `not_in_source` byte, outside comments and bracket arguments. The
 /// returned slices point into `text`; the caller owns the slice of them.
 fn cmakeSources(gpa: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]const []const u8 {
     var sources: std.ArrayList([]const u8) = .empty;

@@ -12,9 +12,8 @@ pub const Sdk = union(enum) {
     missing: *std.Build.Step,
 };
 
-/// Returns null for targets other than macOS. `override` is `-Dmacos-sdk`;
-/// without it the SDK is what `xcrun --sdk macosx --show-sdk-path` prints,
-/// the lookup Zig itself does for the native target.
+/// Null for targets other than macOS. `override` is `-Dmacos-sdk`; without it
+/// the SDK is what `xcrun --sdk macosx --show-sdk-path` prints.
 pub fn find(b: *std.Build, target: std.Build.ResolvedTarget, override: ?[]const u8) ?Sdk {
     if (target.result.os.tag != .macos) return null;
     if (override) |path| return .{ .path = path };

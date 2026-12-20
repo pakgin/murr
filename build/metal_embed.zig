@@ -1,23 +1,22 @@
 //! Embeds ggml-metal's kernel sources in the engine, as `GGML_METAL_EMBED_LIBRARY`
-//! does in ggml/src/ggml-metal/CMakeLists.txt. Each kernel source gets the
-//! headers it includes prepended, with their includes dropped and `ggml-common.h`
-//! and `ggml-metal-impl.h` inlined, and the result goes between the
-//! `ggml_metallib_<kernel>_start` and `_end` symbols that ggml-metal-device.m
-//! reads. ggml compiles the sources on the GPU when the engine registers the
-//! Metal device. build/ggml.zig runs it:
+//! does in ggml/src/ggml-metal/CMakeLists.txt. Each kernel, with the headers it
+//! includes prepended and `ggml-common.h` and `ggml-metal-impl.h` inlined, goes
+//! between the `ggml_metallib_<kernel>_start` and `_end` symbols that
+//! ggml-metal-device.m reads. ggml compiles them on the GPU when the engine
+//! registers the Metal device.
 //!
 //!     metal_embed <ggml/src> <output.s> <kernel>...
 
 const std = @import("std");
 
-/// The largest file read. The largest input, mul_mv.metal, is about 136 KiB.
+/// The largest input, mul_mv.metal, is about 136 KiB.
 const source_max_bytes = 1024 * 1024;
 
-/// The kernel headers in the order CMake prepends them. common.h always comes
-/// first; each other header comes only when the kernel source includes it.
+/// In the order CMake prepends them. common.h always comes first; each other
+/// header comes only when the kernel source includes it.
 const kernel_headers = [_][]const u8{ "common.h", "dequantize.h", "quantize.h", "fa_common.metal", "fa_vec_common.metal" };
 
-/// The files a kernel library is built from, read once.
+/// The files every kernel library is built from, read once.
 const Inputs = struct {
     /// Indexed like `kernel_headers`.
     headers: [kernel_headers.len][]const u8,
@@ -26,13 +25,13 @@ const Inputs = struct {
 };
 
 pub fn main(init: std.process.Init) !u8 {
-    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    const arena = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(arena);
     if (args.len < 4) {
         std.log.err("usage: metal_embed <ggml/src> <output.s> <kernel>...", .{});
         return 2;
     }
     const io = init.io;
-    const arena = init.arena.allocator();
     const src = try std.Io.Dir.cwd().openDir(io, args[1], .{});
     defer src.close(io);
     var inputs: Inputs = .{

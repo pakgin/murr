@@ -1,6 +1,6 @@
 //! Rewrites transcribe.cpp's `src/transcribe-arch.cpp` so that its registry
-//! lists only the families named on the command line, and the engine links
-//! only those families (ROADMAP.md section 7.3). build/transcribe.zig runs it:
+//! lists, and the engine links, only the families named on the command line
+//! (ROADMAP.md section 7.3).
 //!
 //!     family_registry <transcribe-arch.cpp> <output> <family>...
 

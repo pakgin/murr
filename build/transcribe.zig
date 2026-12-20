@@ -1,13 +1,11 @@
-//! transcribe.cpp compiled as its CMake build compiles the `transcribe` target
-//! in src/CMakeLists.txt (ROADMAP.md section 7.3), with only the model families
-//! named in `-Dfamilies`.
+//! transcribe.cpp built as src/CMakeLists.txt builds the `transcribe` target
+//! (ROADMAP.md section 7.3), with only the families in `-Dfamilies`.
 
 const std = @import("std");
 const ggml = @import("ggml.zig");
 
-/// The commit that tag v0.6.0, pinned in build.zig.zon, points to. CMake stamps
-/// `git rev-parse --short HEAD` and falls back to "unknown" for a source archive.
-/// The version is in include/transcribe.h.
+/// The commit of tag v0.6.0, pinned in build.zig.zon. CMake stamps
+/// `git rev-parse --short HEAD`, which a source archive can't answer.
 const commit = "fcdf11c";
 
 pub const default_families = "whisper,silero_vad";
@@ -41,7 +39,7 @@ const Family = enum {
     whisper,
 };
 
-/// The encoders families share, one source file each under src/.
+/// Encoders that several families share.
 const Encoder = enum {
     causal_lm,
     conformer,
@@ -62,7 +60,7 @@ const Sources = struct {
     /// Under src/arch/<family>/, in src/CMakeLists.txt's order.
     files: []const []const u8,
     encoders: []const Encoder = &.{},
-    /// Other families whose code this family's code calls.
+    /// Families this family's code calls.
     families: []const Family = &.{},
     /// Files CMake compiles with `-ffp-contract=off`: they reproduce PyTorch's
     /// float arithmetic bit for bit, so multiplies and adds must not fuse.
@@ -115,9 +113,7 @@ const core_files: []const []const u8 = &.{
     "transcribe-batch-util.cpp",
 };
 
-/// Every src/ file that this build compiles for some `-Dfamilies`, with
-/// `registry_file`, which it compiles rewritten. build/upstream_check.zig
-/// compares the list with src/CMakeLists.txt.
+/// Every src/ file some `-Dfamilies` compiles, for build/upstream_check.zig.
 pub const upstream_compiled: []const []const u8 = blk: {
     @setEvalBranchQuota(10_000);
     var files: []const []const u8 = core_files ++ .{ registry_file, miniz_file };
@@ -130,7 +126,7 @@ pub const upstream_compiled: []const []const u8 = blk: {
 };
 
 /// transcribe.cpp's model loader reads legacy `.bin` files through these
-/// families whatever the registry holds, so every `-Dfamilies` list needs them.
+/// families whatever the registry holds, so every `-Dfamilies` needs them.
 const loader_families = [_]Family{ .whisper, .silero_vad };
 
 const valid_names = blk: {
@@ -145,45 +141,36 @@ const Selection = union(enum) {
     invalid: []const u8,
 };
 
-/// Parses `-Dfamilies`, a comma-separated list. Every family the core or a
-/// listed family calls must be listed too, so the list is exactly what the
-/// engine holds. The message is allocated in `arena`.
+/// Parses `-Dfamilies`. Every family the core or a listed family calls must be
+/// listed too, so the list is exactly what the engine holds. The message is
+/// allocated in `arena`.
 fn selectFamilies(arena: std.mem.Allocator, option: []const u8) error{OutOfMemory}!Selection {
     var families: std.EnumSet(Family) = .empty;
     var names = std.mem.tokenizeScalar(u8, option, ',');
     while (names.next()) |name| {
-        const family = std.meta.stringToEnum(Family, name) orelse return .{ .invalid = try std.fmt.allocPrint(
-            arena,
-            "-Dfamilies: unknown family '{s}'. Valid families: {s}",
-            .{ name, valid_names },
-        ) };
+        const family = std.meta.stringToEnum(Family, name) orelse
+            return invalid(arena, "unknown family '{s}'. Valid families: {s}", .{ name, valid_names });
         families.insert(family);
     }
     for (loader_families) |needed| {
-        if (!families.contains(needed)) return .{ .invalid = try std.fmt.allocPrint(
-            arena,
-            "-Dfamilies: add {t}, which transcribe.cpp's model loader calls",
-            .{needed},
-        ) };
+        if (!families.contains(needed)) return invalid(arena, "add {t}, which transcribe.cpp's model loader calls", .{needed});
     }
     var listed = families.iterator();
     while (listed.next()) |family| {
         for (family_sources.get(family).families) |needed| {
-            if (!families.contains(needed)) return .{ .invalid = try std.fmt.allocPrint(
-                arena,
-                "-Dfamilies: add {t}, which {t} calls",
-                .{ needed, family },
-            ) };
+            if (!families.contains(needed)) return invalid(arena, "add {t}, which {t} calls", .{ needed, family });
         }
     }
     return .{ .families = families };
 }
 
-/// Returns the static library. `package` is the transcribe.cpp dependency.
-/// The engine links ggml's library as well.
+fn invalid(arena: std.mem.Allocator, comptime reason: []const u8, args: anytype) error{OutOfMemory}!Selection {
+    return .{ .invalid = try std.fmt.allocPrint(arena, "-Dfamilies: " ++ reason, args) };
+}
+
 pub fn library(
     b: *std.Build,
-    package: *std.Build.Dependency,
+    transcribe_cpp: *std.Build.Dependency,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
     families_option: []const u8,
@@ -206,11 +193,11 @@ pub fn library(
         },
     };
 
-    module.addIncludePath(package.path("include"));
-    module.addIncludePath(package.path("src"));
-    module.addIncludePath(package.path("ggml/include"));
-    // The definitions src/CMakeLists.txt gives the target. TRANSCRIBE_BUILD and
-    // TRANSCRIBE_STATIC only choose Windows DLL attributes.
+    module.addIncludePath(transcribe_cpp.path("include"));
+    module.addIncludePath(transcribe_cpp.path("src"));
+    module.addIncludePath(transcribe_cpp.path("ggml/include"));
+    // src/CMakeLists.txt's definitions, without TRANSCRIBE_BUILD and
+    // TRANSCRIBE_STATIC, which only choose Windows DLL attributes.
     module.addCMacro("TRANSCRIBE_COMMIT", "\"" ++ commit ++ "\"");
     for ([_][]const u8{ "MINIZ_NO_INFLATE_APIS", "MINIZ_NO_STDIO", "MINIZ_NO_TIME", "MINIZ_NO_ZLIB_COMPATIBLE_NAMES" }) |name| {
         module.addCMacro(name, "");
@@ -221,11 +208,9 @@ pub fn library(
         module.addCMacro("TRANSCRIBE_HAS_BLAS", "1");
         module.linkFramework("Accelerate", .{});
     }
-    // Lets the loader ask a Metal backend whether its GPU has simdgroup matrix
-    // multiply, and keep ggml-metal's overlapped command buffer commits.
     if (with_metal) module.addCMacro("TRANSCRIBE_HAS_METAL", "1");
 
-    const src = package.path("src");
+    const src = transcribe_cpp.path("src");
     ggml.addGroup(b, module, src, .{ .cpp = core_files });
     // miniz is third-party C; CMake silences its warnings.
     ggml.addGroup(b, module, src, .{ .c = &.{miniz_file}, .flags = &.{"-w"} });
