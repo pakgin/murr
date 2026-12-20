@@ -71,8 +71,14 @@ pub fn build(b: *std.Build) void {
     }));
     boundary_check.addArtifactArg(daemon);
     boundary_check.addDirectoryArg(b.path("src/engine"));
+    boundary_check.addArg("root");
+    boundary_check.addFileArg(daemon.root_module.root_source_file.?);
     for (daemon.root_module.getGraph().modules) |module| {
-        if (module.root_source_file) |file| boundary_check.addFileArg(file);
+        for (module.import_table.keys(), module.import_table.values()) |name, imported| {
+            const file = imported.root_source_file orelse continue;
+            boundary_check.addArg(name);
+            boundary_check.addFileArg(file);
+        }
     }
     b.step("check-boundaries", "Fail if the daemon imports src/engine/ or links ggml, transcribe.cpp or C++").dependOn(&boundary_check.step);
 

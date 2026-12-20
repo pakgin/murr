@@ -813,7 +813,7 @@ zig build dist               release archives
 -Dmacos-sdk=/path            overrides the xcrun lookup
 ```
 
-`zig build check-boundaries` enforces the process split ([RULES.md](RULES.md) R1.3). `build/boundary_check.zig` fails, naming the importing file, if any file reachable from the daemon's modules imports `src/engine/`, including files for other platforms. It also fails if the symbol table of the built `murr` executable contains `ggml_`, `transcribe_` or mangled C++ symbols. A stripped executable fails too, because there is nothing to check: `ReleaseSmall` strips on Linux, so run the check on a Debug build, as CI does.
+`zig build check-boundaries` enforces the process split ([RULES.md](RULES.md) R1.3). `build/boundary_check.zig` fails, naming the module or file, if one of the daemon's modules has its root file in `src/engine/`, or if any file reachable from them imports `src/engine/`, including files for other platforms. Importing a module that `build.zig` did not pass to the check fails too, so a module added later cannot go unchecked. The check also fails if the symbol table of the built `murr` executable contains `ggml_`, `transcribe_` or mangled C++ symbols. A stripped executable fails too, because there is nothing to check: `ReleaseSmall` strips on Linux, so run the check on a Debug build, as CI does.
 
 ### 7.2 Toolchain and targets
 
