@@ -65,12 +65,23 @@ pub fn build(b: *std.Build) void {
     upstream_check.addDirectoryArg(transcribe_cpp.path(""));
     b.step("check-upstream", "Fail if transcribe.cpp's or ggml's CMake source lists differ from build/").dependOn(&upstream_check.step);
 
+    const boundary_check = b.addRunArtifact(b.addExecutable(.{
+        .name = "boundary_check",
+        .root_module = b.createModule(.{ .root_source_file = b.path("build/boundary_check.zig"), .target = b.graph.host }),
+    }));
+    boundary_check.addArtifactArg(daemon);
+    boundary_check.addDirectoryArg(b.path("src/engine"));
+    for (daemon.root_module.getGraph().modules) |module| {
+        if (module.root_source_file) |file| boundary_check.addFileArg(file);
+    }
+    b.step("check-boundaries", "Fail if the daemon imports src/engine/ or links ggml, transcribe.cpp or C++").dependOn(&boundary_check.step);
+
     const test_step = b.step("test", "Run unit and integration tests");
     for ([_]*std.Build.Step.Compile{ daemon, engine }) |exe| {
         const tests = b.addTest(.{ .root_module = exe.root_module, .filters = test_filters });
         test_step.dependOn(&b.addRunArtifact(tests).step);
     }
-    for ([_][]const u8{ "build/transcribe.zig", "build/family_registry.zig", "build/metal_embed.zig", "build/upstream_check.zig" }) |path| {
+    for ([_][]const u8{ "build/transcribe.zig", "build/family_registry.zig", "build/metal_embed.zig", "build/upstream_check.zig", "build/boundary_check.zig" }) |path| {
         const tests = b.addTest(.{
             .root_module = b.createModule(.{ .root_source_file = b.path(path), .target = b.graph.host }),
             .filters = test_filters,

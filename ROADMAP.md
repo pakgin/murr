@@ -680,6 +680,7 @@ murr/
     family_registry.zig        rewrites transcribe-arch.cpp's registry to the -Dfamilies list
     metal_embed.zig            embeds ggml-metal's kernel sources in an assembly file
     upstream_check.zig         compares our source lists with upstream CMake
+    boundary_check.zig         checks that murr has no engine imports or inference symbols
     macos_sdk.zig              xcrun SDK lookup; framework, include and library paths
     bundle.zig                 .app assembly, Info.plist, codesign
   src/
@@ -769,7 +770,7 @@ murr/
     linux/                     murr.service, murr.desktop
     homebrew/murr.rb           cask template for the tap
   contrib/                     waybar, sketchybar, tmux, sway, Hyprland, skhd snippets
-  .github/workflows/           ci.yml: format, build, check-upstream and test on macOS and Linux, and build for aarch64-macos.15.0, for each pull request; bench.yml from v0.5
+  .github/workflows/           ci.yml: format, build, check-upstream, check-boundaries and test on macOS and Linux, and build for aarch64-macos.15.0, for each pull request; bench.yml from v0.5
   docs/
     benchmarks.md
   flake.nix
@@ -812,7 +813,7 @@ zig build dist               release archives
 -Dmacos-sdk=/path            overrides the xcrun lookup
 ```
 
-`zig build check-boundaries` enforces the process split ([RULES.md](RULES.md) R1.3). It fails if any file reachable from the daemon's root module imports `src/engine/`, or if the symbol table of the built `murr` executable contains `ggml_` or `transcribe_` symbols or a C++ runtime.
+`zig build check-boundaries` enforces the process split ([RULES.md](RULES.md) R1.3). `build/boundary_check.zig` fails, naming the importing file, if any file reachable from the daemon's modules imports `src/engine/`, including files for other platforms. It also fails if the symbol table of the built `murr` executable contains `ggml_`, `transcribe_` or mangled C++ symbols. A stripped executable fails too, because there is nothing to check: `ReleaseSmall` strips on Linux, so run the check on a Debug build, as CI does.
 
 ### 7.2 Toolchain and targets
 
@@ -960,7 +961,7 @@ After v0.5, the two branches are independent and can proceed in parallel.
 
 ### v0.1.0 "hear" (macOS, CLI only)
 
-- `build.zig` compiles transcribe.cpp and ggml with the CPU and Metal backends and the `whisper` and `silero_vad` families, plus `check-upstream`.
+- `build.zig` compiles transcribe.cpp and ggml with the CPU and Metal backends and the `whisper` and `silero_vad` families, plus `check-upstream` and `check-boundaries`.
 - `murr-engine` with the engine protocol, `c.zig` and the ABI test.
 - `murr once` and `murr transcribe` with AudioQueue capture.
 - Catalog entries for `whisper-base.en`, `whisper-small` and `silero-vad-v6.2`, and `murr model pull` with SHA-256 checks.

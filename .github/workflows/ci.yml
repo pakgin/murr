@@ -68,6 +68,9 @@ jobs:
       - name: Engine source lists match upstream CMake
         run: zig build check-upstream
 
+      - name: Daemon has no inference code
+        run: zig build check-boundaries
+
       # Zig finds the SDK itself for the native target, so only an explicit
       # target exercises build/macos_sdk.zig.
       - name: Build for the macOS release target
