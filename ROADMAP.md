@@ -217,7 +217,7 @@ All backends deliver 16 kHz mono `f32`.
 
 - macOS: `AudioQueueNewInput` with 16 kHz mono packed Float32. AudioQueue accepts this format and converts from the device rate (checked locally; conversion quality is checked against a reference resampler in v0.1). Three buffers of 20 ms. The device is selected by UID through `kAudioQueueProperty_CurrentDevice`. A property listener on the default input device raises `device_lost`.
 - Linux: the PulseAudio simple API (`pa_simple_new` with `PA_STREAM_RECORD`, `PA_SAMPLE_FLOAT32LE`, 16000 Hz, 1 channel) on a reader thread. It runs on PipeWire through pipewire-pulse. `libpulse-simple.so.0` is loaded with `dlopen`.
-- `file:<path>`: reads a WAV and plays it into the ring in real time or as fast as possible. Tests, benchmarks and `murr transcribe` use it.
+- `file:<path>`: reads a WAV and plays it into the ring in real time or as fast as possible. Tests, benchmarks and `murr transcribe` use it. `src/audio/wav.zig` reads 16 kHz mono 16-bit PCM or 32-bit float, plain or as WAVE_FORMAT_EXTENSIBLE, up to 300 s, and rejects any other format with a message naming it. Nothing resamples.
 
 The ring is single-producer, single-consumer, lock-free, with a capacity of 32768 samples (2 s). Overflow drops the oldest samples and increments a counter shown in `status`. The utterance copy is 16-bit and grows in 1 s chunks up to `audio.max_record_secs` (default 300, at most 9.6 MB). It is freed when the job finishes.
 
