@@ -126,6 +126,7 @@ test "cli output lands after what a redirected file already holds" {
 }
 
 test {
+    _ = @import("audio/ring.zig");
     _ = @import("config/paths.zig");
     _ = @import("config/schema.zig");
 }
