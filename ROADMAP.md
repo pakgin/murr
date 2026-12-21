@@ -1,6 +1,6 @@
 # murr roadmap
 
-Status: draft, revised 2026-12-18.
+Status: draft, revised 2026-12-20.
 
 murr is a local speech-to-text dictation tool for macOS and Linux, written in Zig. You hold a hotkey, speak, and the text is pasted into the focused app; audio never leaves the machine. It follows the workflow of [Handy](https://github.com/cjpais/Handy) and uses the same inference library, [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp). The design target is idle cost: the resident process holds no model and no inference runtime and wakes only on input, while the model runs in a worker process that exits when idle.
 
@@ -31,7 +31,7 @@ Goals for 1.0:
 1. Near-zero idle cost. The daemon links no inference code, runs no repeating timers while idle, and stays within the budgets in [section 9](#9-performance-budgets), which CI enforces.
 2. The core Handy workflow: hold or toggle a hotkey, speak, get pasted text. Also history, custom words, post-processing through a command or a built-in LLM client, and Whisper's translate-to-English task.
 3. Unix-style control. One binary is both daemon and CLI, and every action in the menu is also a socket command.
-4. macOS (Apple silicon, 15.0 or later) and Linux (X11, wlroots compositors, GNOME and KDE on Wayland).
+4. macOS (Apple silicon, 15.0 or later) and Linux (X11, wlroots compositors, GNOME and KDE on Wayland). Inference runs on the GPU where there is one, through Metal on macOS and Vulkan on Linux, and falls back to the CPU.
 5. One plain TOML config file, plus a few menu toggles stored separately so the file is never rewritten by the program.
 
 Out of scope before 1.0:
@@ -39,19 +39,23 @@ Out of scope before 1.0:
 - A settings window. The menu bar menu and the config file cover settings.
 - Windows. Platform code sits behind interfaces, so adding Windows means adding a `platform/windows/` directory.
 - Live partial text while speaking. transcribe.cpp has a streaming API (`transcribe_stream_*`), so this stays possible later.
-- GPU inference on Linux. Linux uses ggml's CPU backend.
+- CUDA and ROCm. Linux GPUs are used through Vulkan.
+- Vulkan on macOS. macOS uses Metal.
 - An overlay pill on Linux.
-- Intel Macs.
+- Intel Macs, although transcribe.cpp publishes an x86_64 macOS bundle.
+- Patching or rebuilding transcribe.cpp or ggml. murr uses upstream's prebuilt libraries as released ([7.3](#73-engine-libraries)).
 - Telemetry, update checks, accounts. The only network traffic is model downloads and, when configured, the LLM post-processing request.
 
 ## 2. Decisions
 
 | Area | Decision | Reason |
 | --- | --- | --- |
-| Engine library | transcribe.cpp 0.6.x (MIT), GGUF models | One C API covers Whisper, Parakeet, Moonshine and Silero VAD on ggml. Weights are memory-mapped on CPU and Metal. It is Handy's engine, so models and behavior match. |
+| Engine library | transcribe.cpp 0.6.x (MIT), GGUF models | One C API covers Whisper, Parakeet, Moonshine, Silero VAD and 21 other families on ggml. Weights are memory-mapped on CPU and Metal. It is Handy's engine, so models and behavior match. |
 | Process model | Inference in a separate `murr-engine` worker | The daemon never links ggml. Unloading means the worker exits, which returns all of its memory. A crash or GPU hang in the engine does not take the daemon down, and the worker needs no OS permissions. |
-| Engine families | Whisper and Silero VAD first, Parakeet and Moonshine in v0.6 | Families are a build option (`-Dfamilies=`); adding one needs no engine code. |
-| Build | Pure `build.zig`, including transcribe.cpp and ggml | One toolchain and pinned dependencies through `build.zig.zon`. The cost is keeping our source lists in step with upstream CMake ([7.3](#73-engine-build)). |
+| Engine libraries | Upstream's prebuilt `transcribe-native` bundles, pinned by tag and hash in `build.zig.zon`; murr compiles no C++ | Every backend and family upstream ships, including Vulkan, without mirroring its CMake build. The cost is shipping shared libraries we did not build, with upstream's build flags ([7.3](#73-engine-libraries)). |
+| Engine families | Every family in the bundle loads; the catalog lists only the tested models | The bundle carries all 25 families. Any `.gguf` loads through `model.id`, and a model joins the catalog only with golden tests and benchmarks ([4.5](#45-models)). |
+| GPU backends | Metal on macOS, Vulkan on Linux, CPU fallback on both | Both come in the bundles. `engine.backend = "auto"` picks the GPU when one exists ([4.4](#44-engine-worker-and-protocol)). |
+| Build | `build.zig` builds the Zig code and links the bundle for the target; CI builds and tests each target on its own runner | One toolchain for our code, and no C++ toolchain, CMake or Vulkan SDK for contributors or CI. |
 | Zig | 0.17.1, pinned | Latest stable release (2026-11-02). fx pins the same version. |
 | macOS floor | 15.0, arm64 only | Zig 0.17.1's standard library supports macOS 15.0 to 27.0 (`lib/std/Target.zig`). |
 | macOS UI code | About 400 lines of Objective-C behind a C API | Zig 0.17.1 compiles `.m` files with `-fobjc-arc` and links AppKit (tested). Plain AppKit code is easier to review than runtime `objc_msgSend` calls from Zig. |
@@ -72,8 +76,9 @@ Out of scope before 1.0:
                 │
 ┌───────────────▼────────────────┐   framed binary    ┌──────────────────────────┐
 │ murr daemon (long-running)     │◄──────────────────►│ murr-engine (worker)     │
-│ loop, session, trigger         │   socketpair       │ transcribe.cpp + ggml    │
-│ audio capture, inject, ui      │                    │ VAD + STT, one model     │
+│ loop, session, trigger         │   socketpair       │ libtranscribe + ggml     │
+│ audio capture, inject, ui      │                    │ (upstream bundle)        │
+│                                │                    │ VAD + STT, one model     │
 │ ipc server, config, history    │                    │ no permissions, no net   │
 └──────┬─────────────────┬───────┘                    └──────────────────────────┘
        │ unix socket     │ spawn, short-lived
@@ -83,11 +88,11 @@ Out of scope before 1.0:
 | Process | Lifetime | Owns |
 | --- | --- | --- |
 | `murr daemon` (on macOS, the app itself) | Login to logout | OS permissions, audio capture, hotkeys, UI, the socket, config, history. Links no inference code. |
-| `murr-engine` | From the first recording until `engine.idle_secs` after the last job | The model, the VAD model, all ggml and Metal state. Receives PCM, returns text. |
+| `murr-engine` | From the first recording until `engine.idle_secs` after the last job | The model, the VAD model, all ggml, Metal and Vulkan state. Receives PCM, returns text. |
 | Helpers: `murr _llm`, `murr model pull`, user commands | One request | Network and TLS state, user scripts. Keeps HTTP code paths out of the daemon's resident memory between uses. |
 | CLI clients: `murr toggle`, `murr status`, and so on | One request | Nothing. Connect, send, print, exit. |
 
-The daemon and the engine are separate executables rather than one binary with an `engine` subcommand. That way the daemon contains no C++ runtime, no ggml static initializers and no embedded Metal library, so its binary and idle footprint stay small. On macOS both are signed Mach-O files inside the bundle.
+The daemon and the engine are separate executables rather than one binary with an `engine` subcommand. That way the daemon contains no C++ runtime, no ggml static initializers and no embedded Metal library, so its binary and idle footprint stay small. Only `murr-engine` loads the transcribe.cpp and ggml shared libraries. On macOS both executables and those libraries are signed Mach-O files inside the app bundle.
 
 ### 3.2 Comparison with Handy
 
@@ -107,7 +112,7 @@ Handy 0.10.3 (2026-12-07) is the reference design. Rows marked "same" follow Han
 | Remote control | Single-instance plugin forwards CLI flags; SIGUSR2 toggles | Unix socket, newline-delimited JSON | Supports replies, status streams and scripting. |
 | Post-processing | Built-in LLM providers, Apple Intelligence, a transcription hook executable | Command steps and a built-in OpenAI- and Anthropic-format client | No Apple Intelligence before 1.0. |
 | History | SQLite plus WAV files | JSONL, audio optional | No SQLite dependency. |
-| Models | 88-entry catalog of GGUFs from huggingface.co/handy-computer | Small curated subset of the same GGUFs, pinned revisions and SHA-256 | Fewer families compiled in. |
+| Models | 88-entry catalog of GGUFs from huggingface.co/handy-computer | Small curated subset of the same GGUFs, pinned revisions and SHA-256; any other GGUF loads by path | Only models with golden tests and benchmarks are listed. |
 
 ### 3.3 One dictation, end to end
 
@@ -182,7 +187,7 @@ crashed ─► backoff (0.5 s, 1 s, 2 s, ... max 30 s) ─► absent
 - The idle timer is armed when the worker is ready with no jobs and cancelled when a job arrives.
 - A model or backend change waits for the current job, stops the worker, and loads the new model on the next job.
 - Watchdog: each job has a deadline of 10 s plus twice its audio length. On expiry the supervisor kills the worker, respawns it, and retries the job once from the daemon's 16-bit copy.
-- After two crashes within 60 s on Metal, the next spawn uses `--backend cpu` and status reports `degraded`. Handy added the same fallback in PR #2208.
+- After two crashes within 60 s on a GPU backend (Metal or Vulkan), or one failed `load` there, the next spawn uses `--backend cpu` and status reports `degraded`. A CPU spawn never registers a GPU backend, so a broken driver's code never runs and can't crash the fallback ([4.4](#44-engine-worker-and-protocol)). Handy added the same fallback in PR #2208.
 
 The trigger (`trigger.zig`) is a pure function of mode, key events and timestamps, tested with a fake clock:
 
@@ -215,13 +220,24 @@ The start cue plays while the microphone opens. Samples captured during the cue'
 
 ### 4.4 Engine worker and protocol
 
-`murr-engine` is a Zig program linking transcribe.cpp. It has two threads: a reader that decodes frames from fd 3 and sets an atomic cancel flag on `cancel`, and a compute thread that runs VAD and transcription. `transcribe_set_abort_callback` reads the cancel flag.
+`murr-engine` is a Zig program linked against `libtranscribe` from the bundle ([7.3](#73-engine-libraries)). It calls only the transcribe.cpp C API, never ggml directly. It has two threads: a reader that decodes frames from fd 3 and sets an atomic cancel flag on `cancel`, and a compute thread that runs VAD and transcription. `transcribe_set_abort_callback` reads the cancel flag.
 
 The daemon starts it with `posix_spawn`, passing one end of `socketpair(AF_UNIX, SOCK_STREAM)` as fd 3, stdin from `/dev/null`, and stderr into the daemon log with an `[engine]` prefix:
 
 ```
-murr-engine --fd 3 --backend auto|metal|cpu --threads N
+murr-engine --fd 3 --backend auto|metal|vulkan|cpu --threads N
 ```
+
+`--backend` sets the allowed-backend mask passed to `transcribe_init_backends_ex`. A backend outside the mask is never registered: its module is never opened and its driver code never runs.
+
+| `--backend` | Mask | Device used |
+| --- | --- | --- |
+| `auto` (default) | All | The first GPU device registered (Metal on macOS, Vulkan on Linux), otherwise the CPU |
+| `metal` | Metal and CPU | Metal; macOS only |
+| `vulkan` | Vulkan and CPU | Vulkan; Linux only |
+| `cpu` | CPU | The CPU. The supervisor's fallback spawn uses it. |
+
+On Linux, `auto` uses Vulkan whenever a Vulkan GPU, integrated or discrete, is present. ggml-vulkan never uses CPU-type Vulkan devices such as llvmpipe. Without `libvulkan.so.1` or a GPU driver, the Vulkan module fails to load or finds no device, and the engine runs on the CPU and says so in `loaded`.
 
 Each frame is a little-endian `u32` length, a `u8` type, and a payload of at most 1 MiB. Payloads are fixed structs and length-prefixed strings encoded by `proto/engine.zig`; there is no JSON on this path. Both binaries ship together, so a protocol version mismatch means a broken install: the daemon logs it and refuses to use the worker.
 
@@ -234,7 +250,7 @@ Each frame is a little-endian `u32` length, a `u8` type, and a payload of at mos
 | | `end`, `cancel` | `job_id` |
 | | `shutdown` | none |
 | engine → daemon | `hello` | `proto`, `transcribe_version`, `transcribe_commit` |
-| | `loaded` | `arch`, `variant`, `backend`, capability bits (translate, vocabulary, languages), `load_ms` |
+| | `loaded` | `arch`, `variant`, `backend`, `device` (for example "Apple M1" or the Vulkan GPU's name), capability bits (translate, vocabulary, languages), `load_ms` |
 | | `vad` | `job_id`, `speech_start` or `speech_end`, `at_ms` |
 | | `result` | `job_id`, `text`, `detected_language`, `audio_ms`, `speech_ms`, timings (`vad_ms`, `stt_ms`, `total_ms`) |
 | | `no_speech` | `job_id` |
@@ -242,15 +258,15 @@ Each frame is a little-endian `u32` length, a `u8` type, and a payload of at mos
 
 The engine maps messages to the transcribe.cpp C API like this:
 
-- Startup: `transcribe_log_set` with a callback that filters by level and writes to stderr, then `transcribe_init_backends_default`.
-- `load`: `transcribe_model_load_params_init` and `transcribe_model_load_file` for the STT model and the VAD model, then `transcribe_session_init`, `transcribe_vad_session_init`, and `transcribe_model_get_capabilities`.
+- Startup: `transcribe_log_set` with a callback that filters by level and writes to stderr, then `transcribe_init_backends_ex` with the mask from `--backend` and a NULL `artifact_dir`, so backend modules are found next to `libtranscribe` and nowhere else. The device is chosen with `transcribe_device_count`, `transcribe_device_get` and `transcribe_device_get_info`.
+- `load`: `transcribe_model_load_params_init` and `transcribe_model_load_file` for the STT model and the VAD model, then `transcribe_session_init`, `transcribe_vad_session_init`, and `transcribe_model_get_capabilities`. If the STT model's `transcribe_model_roles` lacks `TRANSCRIBE_ROLE_ASR`, as a diarization or turn-detection model's does, `load` fails with an error that names its family.
 - `begin` and `audio`: `transcribe_vad_stream_feed` per frame; samples are appended to the job buffer.
 - `end`: `transcribe_vad_stream_flush` and `transcribe_vad_get_segment` to collect speech, then `transcribe_run` with `transcribe_run_params` (task, language, vocabulary, prompt). Text comes from `transcribe_full_text`, plus `transcribe_detected_language` and `transcribe_get_timings`. Finally `transcribe_vad_stream_reset`.
 - `shutdown`: `transcribe_session_free`, `transcribe_vad_session_free`, `transcribe_model_free`, exit 0.
 
-Model weights are memory-mapped from the GGUF file on CPU and Metal, so they are clean file-backed pages that the OS can reclaim and that do not count in macOS `phys_footprint`. A mapped file must never be rewritten in place (the process gets SIGBUS), so downloads always write a new file and rename it over the old one.
+Model weights are memory-mapped from the GGUF file on CPU and Metal, so they are clean file-backed pages that the OS can reclaim and that do not count in macOS `phys_footprint`. On Vulkan the weights are expected to be copied into device memory at load, which on an integrated GPU is system RAM. v0.8 measures this; either way, the worker's exit at idle unload returns it. A mapped file must never be rewritten in place (the process gets SIGBUS), so downloads always write a new file and rename it over the old one.
 
-Bindings are hand-written `extern` declarations in `src/engine/c.zig` for the 30 or so functions and structs we use. `@cImport` is deprecated since Zig 0.16 and the TranslateC build step since 0.17, and a short hand-written file is easy to review. `src/engine/abi_test.zig` compares `@sizeOf` and `@alignOf` of each mirrored struct against `transcribe_abi_struct_size` and `transcribe_abi_struct_align`, so an ABI change in a transcribe.cpp upgrade fails `zig build test`.
+Bindings are hand-written `extern` declarations in `src/engine/c.zig` for the 30 or so functions and structs we use. `@cImport` is deprecated since Zig 0.16 and the TranslateC build step since 0.17, and a short hand-written file is easy to review. The bundles carry no headers, so `c.zig` is written against `include/transcribe.h` of the pinned tag. `src/engine/abi_test.zig` compares `@sizeOf` and `@alignOf` of each mirrored struct against `transcribe_abi_struct_size` and `transcribe_abi_struct_align`, so an ABI change in a transcribe.cpp upgrade fails `zig build test`. The build also checks the bundle's `contract.json` ([7.3](#73-engine-libraries)), so an upgrade can't skip reviewing the declarations.
 
 The daemon knows only the protocol. A different engine would be a different worker binary that speaks it, selected with `engine.path`. There is no in-process engine interface.
 
@@ -287,6 +303,8 @@ Initial entries (Q8_0 sizes from the transcribe.cpp and Handy catalogs):
 | `moonshine-base`, `moonshine-tiny` | 77 MB, 35 MB | English | MIT | v0.6 |
 
 Moonshine's older non-streaming models for other languages use a non-commercial license and are left out of the catalog. v0.6 picks the default model by benchmark ([milestones](#12-milestones)).
+
+The engine can load every family in the bundle, so speech-to-text families outside the catalog (Canary, Granite, Voxtral, Qwen3-ASR, SenseVoice, GigaAM and the rest) work through `model.id = "<path>.gguf"`, untested by us. A model joins the catalog only with golden fixtures and its WER, latency and footprint in `docs/benchmarks.md`. The families with an LLM decoder (Voxtral, Canary-Qwen, Qwen3-ASR, Granite) need several times the memory of `whisper-small`, so they are left out until benchmarks justify one. The families that don't transcribe (diarization, speaker embeddings, turn detection) have no place in murr's flow.
 
 Files live in `$XDG_DATA_HOME/murr/models/<id>-<quant>.gguf` (default `~/.local/share/murr/models` on both platforms). `model.paths` adds read-only directories to search, for example Handy's model folder so its downloads can be reused. `model.id` can also be a path to any `.gguf`, which skips the catalog and the checksum.
 
@@ -550,7 +568,7 @@ paths = []                    # extra read-only directories to search for GGUF f
 [engine]
 idle_secs = 300               # worker exits after this many idle seconds; 0 = after every job, -1 = never
 preload = false               # start the worker when the daemon starts
-backend = "auto"              # "auto", "metal", "cpu"
+backend = "auto"              # "auto", "metal" (macOS), "vulkan" (Linux), "cpu"
 threads = 0                   # 0 lets transcribe.cpp choose
 path = ""                     # alternative worker binary that speaks the engine protocol
 
@@ -631,7 +649,9 @@ level = "info"                # "debug" also logs transcript text
 | Input device unplugged while recording | Device property listener, read error | Stop, transcribe what was captured, error cue. |
 | Model file missing | `stat` before spawn | Error cue; status `model_missing`; the menu offers the download. |
 | Download checksum mismatch | SHA-256 | Delete the partial file and report; nothing is renamed into place. |
-| Worker fails to spawn or load | Spawn error, `error` frame, or no `loaded` within 30 s | Job fails with error cue; next attempt after backoff. |
+| Worker fails to spawn or load | Spawn error, `error` frame, or no `loaded` within 30 s | Job fails with error cue; next attempt after backoff. A failed load on a GPU backend makes the next attempt use the CPU. |
+| No usable GPU (no `libvulkan.so.1`, no driver, no device) | No GPU device after `transcribe_init_backends_ex` | The engine runs on the CPU and `loaded` says so; `doctor` explains why. |
+| GPU driver crashes or hangs | Worker crash or watchdog, twice within 60 s on Metal or Vulkan | Retry as above, then spawn with `--backend cpu`; status `degraded`. |
 | Worker crashes or hangs during a job | Socket EOF and SIGCHLD, or watchdog | Kill, respawn, retry the job once from the daemon's copy; if that fails too, error cue and an error in history. |
 | No speech | `no_speech` | Soft cue, nothing pasted, no history record. |
 | Accessibility missing at paste | `AXIsProcessTrusted` | Copy the text; pill shows "Copied, press ⌘V". |
@@ -651,8 +671,9 @@ The log is `$XDG_STATE_HOME/murr/daemon.log`, rotated at 1 MiB with two files ke
 
 - Versions of murr, transcribe.cpp and each protocol.
 - Paths in use, and config warnings.
+- The engine backend and device in use, from the smoke test's `loaded`, and whether the supervisor has fallen back to the CPU.
 - On macOS, the Microphone, Accessibility and Input Monitoring status.
-- On Linux, the session type, the backends detected and the fallback chain for each.
+- On Linux, the session type, the backends detected and the fallback chain for each, and whether `libstdc++.so.6` and `libvulkan.so.1` are present.
 - Socket and lock state.
 - Model files and their checksums.
 - An engine smoke test: spawn, load, transcribe one second of silence, expect `no_speech`.
@@ -666,6 +687,7 @@ The log is `$XDG_STATE_HOME/murr/daemon.log`, rotated at 1 MiB with two files ke
 - API keys are read only from an environment variable or a command, and are redacted from logs, `config show` and history.
 - History, overrides, the portal token and logs are mode 0600.
 - The engine worker needs no OS permissions and makes no network connections. On Linux it can later be confined with seccomp or Landlock (after 1.0).
+- The engine's shared libraries are upstream's release binaries, which murr does not build. They are pinned by tag and by Zig content hash in `build.zig.zon`, so a changed download fails the build, and they change only in a reviewed upgrade pull request ([7.3](#73-engine-libraries)). The engine loads backend modules only from its own library directory.
 - Clipboard writes carry the transient marker so clipboard managers skip them, and the clipboard snapshot exists in memory only during the paste.
 
 ## 6. Repository layout
@@ -673,13 +695,9 @@ The log is `$XDG_STATE_HOME/murr/daemon.log`, rotated at 1 MiB with two files ke
 ```
 murr/
   build.zig                    build graph: daemon, engine, ui, tests, bench, bundle, dist
-  build.zig.zon                version, minimum_zig_version = "0.17.1", pinned dependencies
+  build.zig.zon                version, minimum_zig_version = "0.17.1", pinned dependencies and engine bundles
   build/
-    ggml.zig                   ggml, ggml-cpu, ggml-metal sources and flags; runs metal_embed.zig
-    transcribe.zig             transcribe.cpp sources and families; runs family_registry.zig
-    family_registry.zig        rewrites transcribe-arch.cpp's registry to the -Dfamilies list
-    metal_embed.zig            embeds ggml-metal's kernel sources in an assembly file
-    upstream_check.zig         compares our source lists with upstream CMake
+    transcribe_native.zig      picks the bundle for the target, checks contract.json, installs the libraries, sets rpaths
     boundary_check.zig         checks that murr has no engine imports or inference symbols
     macos_sdk.zig              xcrun SDK lookup; framework, include and library paths
     bundle.zig                 .app assembly, Info.plist, codesign
@@ -705,7 +723,7 @@ murr/
     engine/                    compiled into murr-engine only
       main.zig                 fd setup, reader and compute threads
       worker.zig               message handling, transcribe.cpp calls
-      c.zig                    hand-written externs for transcribe.h, transcribe/vad.h and the ggml calls the engine makes
+      c.zig                    hand-written externs for transcribe.h and transcribe/vad.h, and the contract values they were written against
       abi_test.zig             struct size and alignment checks
     proto/
       engine.zig               frame encoding shared by daemon and engine
@@ -770,13 +788,13 @@ murr/
     linux/                     murr.service, murr.desktop
     homebrew/murr.rb           cask template for the tap
   contrib/                     waybar, sketchybar, tmux, sway, Hyprland, skhd snippets
-  .github/workflows/           ci.yml: format, build, check-upstream, check-boundaries and test on macOS and Linux, and build for aarch64-macos.15.0, for each pull request; bench.yml from v0.5
+  .github/workflows/           ci.yml: format, build, check-boundaries and test on each target's own runner (macOS arm64, Linux x86_64, Linux aarch64), and build for aarch64-macos.15.0, for each pull request; bench.yml from v0.5
   docs/
     benchmarks.md
   flake.nix
   mise.toml                    pins Zig 0.17.1 for local development
   LICENSE                      MIT
-  THIRD-PARTY-LICENSES.md      transcribe.cpp, ggml, miniz, zig-toml, and any code ported from Handy
+  THIRD-PARTY-LICENSES.md      transcribe.cpp, ggml, miniz, Silero VAD, the code each bundled family ports, zig-toml, and any code ported from Handy
   README.md                    what exists today and how to build it
   ROADMAP.md                   this design
   RULES.md                     rules every change keeps; they take precedence over AGENTS.md and this file
@@ -795,60 +813,59 @@ Conventions:
 ### 7.1 Steps and options
 
 ```
-zig build                    murr and murr-engine (and the UI layer on macOS)
+zig build                    murr and murr-engine (and the UI layer on macOS); the bundle's libraries go to zig-out/lib
 zig build test               unit and integration tests; no models needed
 zig build test-engine        golden transcription tests; downloads models to the cache
 zig build bench              footprint and latency report as JSON
-zig build check-upstream     fails if transcribe.cpp's or ggml's CMake source lists differ from ours
-zig build check-boundaries   fails if the daemon reaches engine code or links inference symbols
+zig build check-boundaries   fails if the daemon reaches engine code or links inference libraries or symbols
 zig build app                macOS: zig-out/murr.app
 zig build dist               release archives
 
 -Dtest-filter='name'         run only tests whose name matches
 -Dui=true|false              macOS UI layer; false builds a headless daemon
--Dfamilies=whisper,silero_vad
-                             transcribe.cpp families compiled into the engine
--Dmetal=true|false           Metal backend; macOS only, default true on Apple silicon
 -Dsign-identity="..."        codesign identity for `app` and `dist`
 -Dmacos-sdk=/path            overrides the xcrun lookup
 ```
 
-`zig build check-boundaries` enforces the process split ([RULES.md](RULES.md) R1.3). `build/boundary_check.zig` fails, naming the module or file, if one of the daemon's modules has its root file in `src/engine/`, or if any file reachable from them imports `src/engine/`, including files for other platforms. Importing a module that `build.zig` did not pass to the check fails too, so a module added later cannot go unchecked. The check also fails if the symbol table of the built `murr` executable contains `ggml_`, `transcribe_` or mangled C++ symbols. A stripped executable fails too, because there is nothing to check: `ReleaseSmall` strips on Linux, so run the check on a Debug build, as CI does.
+`zig build check-boundaries` enforces the process split ([RULES.md](RULES.md) R1.3). `build/boundary_check.zig` fails, naming the module or file, if one of the daemon's modules has its root file in `src/engine/`, or if any file reachable from them imports `src/engine/`, including files for other platforms. Importing a module that `build.zig` did not pass to the check fails too, so a module added later cannot go unchecked. The check also fails if the symbol table of the built `murr` executable contains `ggml_`, `transcribe_` or mangled C++ symbols, or if `murr` lists `libtranscribe` or a `libggml` library among the shared libraries it loads. A stripped executable fails too, because there is nothing to check: `ReleaseSmall` strips on Linux, so run the check on a Debug build, as CI does.
+
+There is no option to choose families or GPU backends at build time. The bundle decides what the engine holds, and `engine.backend` chooses among its backends at run time.
 
 ### 7.2 Toolchain and targets
 
 - Zig 0.17.1 is pinned in `.minimum_zig_version`, in CI, and in `mise.toml`. A Zig upgrade is its own pull request.
-- Targets: `aarch64-macos.15.0`, `x86_64-linux-gnu.2.31`, `aarch64-linux-gnu.2.31`.
+- Targets: `aarch64-macos.15.0`, `x86_64-linux-gnu.2.31`, `aarch64-linux-gnu.2.31`, each with one bundle ([7.3](#73-engine-libraries)).
+- CI builds and tests each target on a runner of its own OS and architecture: `macos-15` for arm64 macOS, `ubuntu-24.04` for x86_64 Linux and `ubuntu-24.04-arm` for aarch64 Linux. The tests then run against the libraries that target ships ([RULES.md](RULES.md) R7.4).
 - Zig detects the SDK only for the native target. Once `-Dtarget` names macOS, with or without a version, linking a framework fails with `unable to find system framework`. `build/macos_sdk.zig` runs `xcrun --sdk macosx --show-sdk-path` for every macOS target, native included. It adds the SDK's framework directory, its `usr/include` after Zig's own libc headers, and its `usr/lib`, which resolves the frameworks' own dependencies such as Foundation's libobjc. This is the same approach jackielii/skhd.zig uses. `-Dmacos-sdk` overrides the lookup.
-- Command Line Tools alone is enough. Its SDK builds an engine that runs on Metal, because ggml compiles the embedded kernels at run time with the OS's Metal compiler and the build never needs Xcode's `metal` tool.
+- Command Line Tools alone is enough on macOS, and a plain Zig install on Linux. Nothing in the build compiles C++ or Metal, and no CMake, C++ toolchain or Vulkan SDK is needed.
 - macOS artifacts are built on macOS runners, because Apple's SDK license limits its use to Apple hardware.
 
-### 7.3 Engine build
+### 7.3 Engine libraries
 
-transcribe.cpp is fetched by tag with a content hash in `build.zig.zon`, and Zig unpacks it into `zig-pkg/`, which git ignores. Its vendored ggml is used as is: it is pinned to ggml commit `2ca3266` with six downstream patches already applied (see `ggml/UPSTREAM` in transcribe.cpp).
+murr does not compile transcribe.cpp or ggml. Each transcribe.cpp release publishes a `transcribe-native-<version>-<tuple>.tar.gz` bundle per platform, built by upstream's CI from the tagged source with its own CMake. Each bundle holds the same bytes as upstream's validated Python wheel for that platform (`.github/workflows/python-wheels.yml` and `scripts/ci/extract_native_bundle.py` in transcribe.cpp). `murr-engine` links against the bundle for its target:
 
-`build/ggml.zig` and `build/transcribe.zig` compile:
+| Target | Bundle | Contents (v0.6.0, uncompressed) | Total |
+| --- | --- | --- | --- |
+| `aarch64-macos.15.0` | `macos-arm64-metal` | `libtranscribe.dylib` (2.1 MB, all 25 families), `libggml-metal.dylib` (6.0 MB, kernels embedded), `libggml-cpu.dylib`, `libggml-base.dylib`, `libggml.dylib` | 9.9 MB, 2.8 MB compressed |
+| `x86_64-linux-gnu.2.31` | `linux-x86_64-cpu-vulkan` | `libtranscribe.so` (3.1 MB), `libggml-vulkan.so` (43.7 MB), 14 `libggml-cpu-<variant>.so` from `x64` and `sse42` to `zen4` and `sapphirerapids` (19.3 MB), `libggml-base.so`, `libggml.so` | 67.2 MB, 22.6 MB compressed |
+| `aarch64-linux-gnu.2.31` | `linux-aarch64-cpu-vulkan` | `libtranscribe.so` (2.6 MB), `libggml-vulkan.so` (43.7 MB), 8 `libggml-cpu-<variant>.so` from `armv8.0` to `armv9.2` (8.0 MB), `libggml-base.so`, `libggml.so` | 55.4 MB, 18.3 MB compressed |
 
-- ggml core in C and C++, as CMake's `ggml-base` and `ggml` targets list it: `ggml.c`, `ggml.cpp`, `ggml-alloc.c`, `ggml-backend.cpp`, `ggml-backend-meta.cpp`, `ggml-opt.cpp`, `ggml-threading.cpp`, `ggml-quants.c`, `gguf.cpp`, and the backend registry in `ggml-backend-dl.cpp` and `ggml-backend-reg.cpp`.
-- ggml-cpu, including the `arch/arm` or `arch/x86` sources, the `amx/` and `tiled/` kernels, and llamafile's `sgemm.cpp` (tinyBLAS), which transcribe.cpp always enables.
-- ggml-metal with `-Dmetal`, which defaults to true on Apple silicon as transcribe.cpp's `TRANSCRIBE_METAL` does. `build/metal_embed.zig` does what `GGML_METAL_EMBED_LIBRARY` does in CMake. For each of the 37 kernel sources in `ggml-metal/kernels/`, it prepends the headers the source includes, drops their includes, and inlines `ggml-common.h` and `ggml-metal-impl.h`. The 37 results, 5.6 MB in all, go into one generated assembly file between the `ggml_metallib_<kernel>_start` and `_end` symbols that ggml reads. They are `.ascii` data rather than CMake's `.incbin`, so the assembler needs no path to a generated file. ggml compiles them on the GPU when the engine registers the Metal device.
-- transcribe.cpp: `src/*.cpp`, the shared encoders the listed families include (`conformer/`, `causal_lm/`, `sanm/`, `granite_conformer/`), `src/arch/<family>/` for each family in `-Dfamilies`, and `third_party/miniz`. Families call one another's code: the model loader reads legacy `.bin` files through whisper and silero_vad, so every list holds both; parakeet and sortformer call each other, and smart_turn calls whisper. A list that leaves out a family it needs fails the build with the name to add, so `-Dfamilies` is exactly what the engine holds.
-- Each source group gets its CMake target's definitions: `GGML_USE_CPU` and `GGML_USE_METAL` on the registry, `GGML_USE_LLAMAFILE` and `GGML_USE_CPU_REPACK` on ggml-cpu, `GGML_METAL_EMBED_LIBRARY` on ggml-metal, and `GGML_SCHED_MAX_COPIES=4`, `_XOPEN_SOURCE=600`, and `_GNU_SOURCE` on Linux or `_DARWIN_C_SOURCE` on macOS everywhere. On macOS, ggml-cpu also gets `GGML_USE_ACCELERATE`, `ACCELERATE_NEW_LAPACK` and `ACCELERATE_LAPACK_ILP64`, and links Accelerate. `ggml-version.h`, generated from ggml's own `ggml-version.h.in`, supplies `GGML_VERSION` and `GGML_COMMIT`. transcribe.cpp gets the four `MINIZ_NO_*` trims, `-w` on `miniz.c`, `-ffp-contract=off` on nemotron3_diar's `stream.cpp`, and `TRANSCRIBE_COMMIT`, the commit its tag points to, where CMake would stamp "unknown" for a source archive; its version is in `include/transcribe.h`. On macOS it also gets `TRANSCRIBE_HAS_BLAS` and the Accelerate framework, because its mel frontend uses Accelerate on every Apple build, and with Metal it gets `TRANSCRIBE_HAS_METAL`, which lets its loader ask the GPU for simdgroup matrix multiply. C and ggml-metal's Objective-C are compiled as C11 with GNU extensions and C++ as C++17 without them, as transcribe.cpp's top-level CMake sets for every target, ggml's included. C and C++ sources are built without sanitizers (`sanitize_c = .off`), because ggml trips UBSan in Debug builds.
-- On Apple silicon, ggml is always compiled for the baseline CPU (the M1), whatever `-Dcpu` says. transcribe.cpp's CMake turns `GGML_NATIVE` off there for the same reason: native tuning on an M2 or newer enables i8mm, ggml then compiles tinyBLAS out, and CPU inference runs 1.2 to 2.1 times slower.
+- Pinning. `build.zig.zon` lists each bundle as a lazy dependency with its release URL and Zig content hash. A host fetches only the bundles its targets need, and a download whose contents changed fails the build. The transcribe.cpp source archive of the same tag stays pinned only for its headers, which the ABI test reads; nothing in it is compiled.
+- Contract. Each bundle carries a `contract.json` with `version`, `header_hash` and `backends`. `header_hash` is the ABI digest upstream also publishes as `include/transcribe.abihash` (`bbf5386cbd965136` for v0.6.0), which covers prototypes and enum values. `build/transcribe_native.zig` fails the build unless `version` and `header_hash` equal the version and digest `src/engine/c.zig` was written against, so a new bundle can't be linked until the extern declarations have been reviewed against its headers. The ABI test then checks the mirrored struct layouts at run time ([4.4](#44-engine-worker-and-protocol)).
+- Layout. The libraries find one another through `@loader_path` on macOS and `$ORIGIN` on Linux, so they only need to share a directory. `zig build` installs them to `zig-out/lib/`. `murr-engine` links `libtranscribe` alone and finds it through two rpaths: `@executable_path/../lib` and `@executable_path/../Frameworks` on macOS, for the build tree and the app bundle ([8.1](#81-macos)), and `$ORIGIN/../lib` and `$ORIGIN/../../lib/murr` on Linux, for the build tree and the tarball ([8.2](#82-linux)). The daemon links none of them.
+- Backends. On macOS, `libtranscribe` links ggml's CPU and Metal libraries directly. Metal's kernels are embedded in `libggml-metal.dylib` and compiled on the GPU at first use. On Linux, the CPU variants and Vulkan are modules that `transcribe_init_backends_ex` loads from `libtranscribe`'s directory. ggml picks the best CPU variant for the processor at run time, so one engine covers every x86_64 CPU from SSE4.2 up, including those without AVX2 (Handy #537), and every aarch64 CPU from armv8.0. The Vulkan module is opened only when the backend mask allows it ([4.4](#44-engine-worker-and-protocol)).
+- Load-time requirements. The macOS libraries link only libc++, libobjc and system frameworks: Accelerate, Foundation, Metal, MetalKit and CoreFoundation. The Linux libraries need glibc symbols up to 2.27, `libstdc++.so.6` with `GLIBCXX_3.4.22` (GCC 6 or later) and `libgcc_s.so.1`, and the Vulkan module also needs `libvulkan.so.1`. These apply to `murr-engine` only; `murr` still links only glibc ([7.4](#74-platform-libraries)).
+- Build flags. Upstream's flags apply as released: Release builds, `GGML_NATIVE` off on Apple silicon so that tinyBLAS stays compiled in, and ggml's all-variants CPU build on Linux. murr can't change them. A problem goes upstream, and murr stays on the last good tag until a release fixes it.
+- Upgrades. Each upgrade is its own pull request ([RULES.md](RULES.md) R6.7). It changes the version in the bundle URLs and their hashes, updates `c.zig` and its contract values against the new `include/transcribe.h`, runs `zig build test` (which includes the ABI test) and `zig build test-engine` on each target, re-checks `THIRD-PARTY-LICENSES.md` against any family or ported code the release adds, and reports each bundle's size and `zig build bench` before and after.
 
-`src/transcribe-arch.cpp` lists every family in one static array and has no build-time selection. `build/family_registry.zig`, which `build/transcribe.zig` builds and runs as a build step, rewrites that array to list only the families in `-Dfamilies`. The other families' extern declarations stay: a declaration nothing uses links nothing. We will propose a `TRANSCRIBE_FAMILIES` CMake option upstream; if it lands, the generator goes away.
-
-`zig build check-upstream` runs `build/upstream_check.zig`, which reads transcribe.cpp's `src/CMakeLists.txt` and ggml's `src/CMakeLists.txt`, `src/ggml-cpu/CMakeLists.txt` and `src/ggml-metal/CMakeLists.txt`. It fails, naming the path, when CMake lists a source file that `build/transcribe.zig` or `build/ggml.zig` neither compiles nor skips, or no longer lists one they compile or skip. Each build file exports `upstream_compiled`, every file it compiles for some target and option; `build/ggml.zig` also exports `upstream_skipped`, the files CMake lists that murr never compiles (CPU architectures it doesn't target, SpacemiT and KleidiAI), each with its reason. Headers, glob patterns and paths CMake computes from variables are not compared. CI runs it on every pull request, and a weekly job compares engine output from our build with output from an upstream CMake build.
-
-On x86_64 Linux, ggml picks SIMD instructions at compile time, so `dist` builds two engines: an `x86_64_v2` baseline and an `x86_64_v3` build (AVX2, FMA, F16C). The supervisor checks CPUID at spawn and runs the best one; Handy had crashes on CPUs without AVX2 (#537). aarch64 Linux uses a single `armv8-a` baseline until benchmarks justify a tuned build.
-
-Vulkan is not built before 1.0.
+[RULES.md](RULES.md) R6.1 (only glibc linked at load time on Linux) and R6.7 (source lists that match upstream) still describe the source build. They change in their own pull request with the owner's approval (R0.1, R0.2), before the engine moves to the bundles.
 
 ### 7.4 Platform libraries
 
 - macOS daemon: CoreFoundation, AudioToolbox, CoreAudio, Carbon (HIToolbox), ApplicationServices. The UI layer adds AppKit, CoreGraphics, ServiceManagement and UserNotifications. `-Dui=false` drops the UI layer and AppKit.
-- macOS engine: Accelerate, and with Metal also Foundation and Metal. ggml's CMake links MetalKit too, but no ggml source uses it, so the engine leaves it out.
-- Linux: only glibc is linked at load time. `libpulse-simple`, `libX11`, `libXtst`, `libwayland-client`, `libxkbcommon` and `libei` are loaded with `dlopen` when a backend needs them. A missing library disables only that backend, and `doctor` reports it. D-Bus uses our own client.
+- macOS engine: `libtranscribe.dylib` and the ggml libraries from the bundle, which link libc++, libobjc, Accelerate, Foundation, Metal, MetalKit and CoreFoundation.
+- Linux daemon: only glibc is linked at load time. `libpulse-simple`, `libX11`, `libXtst`, `libwayland-client`, `libxkbcommon` and `libei` are loaded with `dlopen` when a backend needs them. A missing library disables only that backend, and `doctor` reports it. D-Bus uses our own client.
+- Linux engine: the bundle's libraries, plus `libstdc++.so.6` and `libgcc_s.so.1` at load time. `libvulkan.so.1` is loaded only through the Vulkan module, and without it the engine runs on the CPU.
 
 ## 8. Packaging and distribution
 
@@ -860,10 +877,11 @@ murr.app/Contents/
                         LSMinimumSystemVersion = 15.0, NSMicrophoneUsageDescription
   MacOS/murr            daemon and CLI; hardened runtime; com.apple.security.device.audio-input
   MacOS/murr-engine     worker; hardened runtime; no entitlements
+  Frameworks/           libtranscribe.dylib and the ggml dylibs from the bundle, re-signed
   Resources/AppIcon.icns
 ```
 
-- Signing goes inside out: `murr-engine`, then `murr`, then the bundle. Each step uses `codesign --options runtime --timestamp` with the Developer ID Application certificate. Then `xcrun notarytool submit --wait` and `xcrun stapler staple`. Every release uses the same certificate and bundle ID, which keeps TCC grants across updates.
+- Signing goes inside out: each dylib in `Frameworks/`, then `murr-engine`, then `murr`, then the bundle. Upstream signs its dylibs ad hoc, and the hardened runtime's library validation loads only libraries signed by Apple or by the executable's own team, so each one is re-signed with our identity. Each step uses `codesign --options runtime --timestamp` with the Developer ID Application certificate. Then `xcrun notarytool submit --wait` and `xcrun stapler staple`. Every release uses the same certificate and bundle ID, which keeps TCC grants across updates.
 - Install: a Homebrew cask in our own tap, with `binary "#{appdir}/murr.app/Contents/MacOS/murr"` putting the CLI on the PATH, plus a notarized zip on the release page. Homebrew 5 deprecated unsigned casks and disables casks that fail Gatekeeper from September 2026, so the cask is published only from v0.3, once signing works.
 - Launch at login: the menu item calls `SMAppService.mainApp` register or unregister. The app is the daemon, so no separate LaunchAgent plist is needed.
 - Updates: `brew upgrade` replaces the bundle at the same path with the same bundle ID and signature. The release checklist installs version N, grants the permissions, upgrades to N+1, then checks that `AXIsProcessTrusted()` is true and that the microphone is still authorized without a prompt.
@@ -874,15 +892,17 @@ murr.app/Contents/
 ```
 murr-<version>-<arch>-linux.tar.gz
   bin/murr
-  libexec/murr/murr-engine              x86_64 also has murr-engine-v3
+  libexec/murr/murr-engine
+  lib/murr/                             libtranscribe.so, the ggml libraries, CPU variants and the Vulkan module from the bundle
   share/systemd/user/murr.service
   share/applications/murr.desktop
   share/doc/murr/LICENSE, THIRD-PARTY-LICENSES.md
 ```
 
-- The binaries need glibc 2.31 or newer and nothing else at load time ([7.4](#74-platform-libraries)).
+- `murr` needs glibc 2.31 or newer and nothing else at load time. `murr-engine` also needs `libstdc++.so.6` (GCC 6 or later) and `libgcc_s.so.1`, which desktop distributions install by default, and uses Vulkan when `libvulkan.so.1` and a GPU driver are present ([7.4](#74-platform-libraries)).
+- The x86_64 tarball is about 23 MB compressed, most of it the Vulkan module (43.7 MB unpacked) and the CPU variants (19.3 MB). One engine serves every CPU class, because ggml picks the CPU variant at run time.
 - `murr service install` writes a systemd user unit (`ExecStart=<path>/murr daemon`, `Restart=on-failure`), or an XDG autostart entry on systems without systemd.
-- `flake.nix` exposes `packages.<system>.default`, built with Zig 0.17.1, and a dev shell. The wrapper sets the library path so the `dlopen` libraries resolve from the Nix store.
+- `flake.nix` exposes `packages.<system>.default`, built with Zig 0.17.1, and a dev shell. The bundle is a fixed-output fetch, and its libraries are patched with `autoPatchelfHook` against the store's libstdc++ and vulkan-loader. The wrapper sets the library path so the `dlopen` libraries resolve from the Nix store.
 
 ## 9. Performance budgets
 
@@ -899,16 +919,20 @@ Measurement method:
 | Daemon idle footprint, headless (macOS and Linux) | ≤ 8 MB | v0.2 | v0.5 |
 | Daemon idle wakeups from our code | 0 per minute | v0.2 | v0.5 |
 | Daemon binary, ReleaseSmall, stripped, macOS arm64 | ≤ 3 MB | v0.2 | v0.5 |
-| Engine binary, default families | Baseline from v0.1; growth over 256 KiB fails | v0.1 | v0.5 |
+| Engine binary, `murr-engine` alone, without the bundle's libraries | Baseline from v0.1; growth over 256 KiB fails | v0.1 | v0.5 |
+| transcribe.cpp bundle size per target, uncompressed and compressed | Tracked only; v0.6.0: 9.9 MB macOS arm64, 67.2 MB Linux x86_64, 55.4 MB Linux aarch64 | v0.1 | n/a |
 | `murr status` round trip | ≤ 5 ms mean | v0.2 | v0.5 (Linux CI) |
 | Hotkey press to mic capturing | ≤ 150 ms | v0.2 | Checked manually |
 | Release to text injected, warm worker, 5 s clip, default model, M1 | ≤ 500 ms | v0.2 | v0.5 (macOS CI) |
 | Extra latency with no worker running (model in page cache) | ≤ 300 ms | v0.2 | v0.5 |
 | Engine footprint while loaded, excluding mapped weights | Tracked only | v0.1 | n/a |
+| Release to text injected on Vulkan, and the first-run Vulkan pipeline build | Tracked only, on the checklist GPUs; CI has no GPU | v0.8 | n/a |
 
 The targets are estimates from the UI skeleton measurement. Each milestone that first measures a metric replaces its target with the measured baseline plus a margin, and records the result in `docs/benchmarks.md`.
 
 CI follows fx's approach. `bench/budgets.json` holds the thresholds; `bench.yml` builds ReleaseSmall, runs `zig build bench -- --ci`, and fails on a breach. The binary size job compares head with base and fails the daemon on growth over 32 KiB (warning at 16 KiB, fx's thresholds), with a ceiling per target. Changing a ceiling takes its own pull request, and the `ci:size-growth` label overrides a single failure. As fx did, a new budget starts as a warning and becomes a failure in a one-line change once it is stable on the runners.
+
+Size budgets cover only the code murr builds: the daemon and `murr-engine`. The bundle's libraries are upstream's bytes, which murr can't shrink, so their size never fails CI. `zig build bench` records each bundle's size, `docs/benchmarks.md` keeps them per release, and a transcribe.cpp upgrade pull request reports the change for each target ([RULES.md](RULES.md) R2.7).
 
 ## 10. Testing
 
@@ -916,7 +940,7 @@ Unit tests run with `zig build test` on both platforms and need no models:
 
 - `trigger`: table-driven over every mode and key sequence, with a fake clock.
 - `session`: every state and event pair, iterated at comptime, is either defined or explicitly rejected.
-- `supervisor`: fake process and fake clock for backoff, watchdog, idle unload and the CPU fallback.
+- `supervisor`: fake process and fake clock for backoff, watchdog, idle unload and the CPU fallback from Metal and from Vulkan, after crashes and after a failed load.
 - `proto/engine`: frame round trips, plus fuzzing with `zig build test --fuzz`.
 - `proto/ipc`: golden JSON.
 - `config`: defaults, layering, the override drop rule, migrations, unknown keys.
@@ -929,15 +953,16 @@ Unit tests run with `zig build test` on both platforms and need no models:
 
 Integration tests run on both platforms without models. `tests/e2e.zig` starts the daemon with `tests/fake_engine.zig` (which returns text derived from its input and can crash, hang or delay on command), the `file:` audio backend and `output.method = "none"`. It drives the daemon over the real socket: start, stop, cancel, queued jobs, crash retry, the hang watchdog, idle unload and reload.
 
-Engine golden tests (`zig build test-engine`, with models cached in CI) run each clip in `tests/fixtures/` through `murr-engine` for every enabled family and require normalized WER under a per-clip threshold. A silence clip must return `no_speech`, and a non-English clip with `task = "translate"` on Whisper must return English.
+Engine golden tests (`zig build test-engine`, with models cached in CI) run each clip in `tests/fixtures/` through `murr-engine` for every family with a catalog entry and require normalized WER under a per-clip threshold. Families outside the catalog are not tested. A silence clip must return `no_speech`, and a non-English clip with `task = "translate"` on Whisper must return English.
 
-`abi_test.zig` checks struct layout against transcribe.cpp ([4.4](#44-engine-worker-and-protocol)).
+`abi_test.zig` checks struct layout against transcribe.cpp ([4.4](#44-engine-worker-and-protocol)), and the build checks the bundle's `contract.json` against `c.zig` ([7.3](#73-engine-libraries)). Both run on each target's own CI runner against the bundle that target ships.
 
 Platform checks are a per-release checklist, with scripted parts in `tests/platform/`:
 
 - macOS: first-run permission flow; grants surviving an in-place update; the pill never taking focus (type in TextEdit while clicking the pill); paste and restore with a clipboard manager running; hotkeys while Secure Event Input is on; `fn` on an Apple keyboard.
 - Linux in CI: X11 under Xvfb, where a test client reports the text it receives through XTest and the clipboard; and sway with `WLR_BACKENDS=headless`, covering data-control and virtual-keyboard.
 - Linux by hand each release: GNOME and KDE on Wayland, using the VM images listed in `tests/platform/README.md`.
+- Vulkan by hand each release, since CI has no GPU: the fixtures on an Intel, an AMD and an NVIDIA GPU with `auto` choosing Vulkan; Vulkan against CPU latency on each; and a machine without `libvulkan.so.1` or a GPU driver, where `auto` runs on the CPU and `doctor` explains why.
 
 ## 11. Versioning
 
@@ -961,11 +986,13 @@ After v0.5, the two branches are independent and can proceed in parallel.
 
 ### v0.1.0 "hear" (macOS, CLI only)
 
-- `build.zig` compiles transcribe.cpp and ggml with the CPU and Metal backends and the `whisper` and `silero_vad` families, plus `check-upstream` and `check-boundaries`.
-- `murr-engine` with the engine protocol, `c.zig` and the ABI test.
+- `build.zig` links `murr-engine` against transcribe.cpp's pinned bundles for all three targets and checks their contracts, plus `check-boundaries`. The source build and `check-upstream` are removed.
+- CI builds and tests on macOS arm64, Linux x86_64 and Linux aarch64 runners.
+- `THIRD-PARTY-LICENSES.md` covers the code every bundled family ports, since the engine now ships all 25.
+- `murr-engine` with the engine protocol, `c.zig`, the ABI test, and `--backend` through the backend mask.
 - `murr once` and `murr transcribe` with AudioQueue capture.
 - Catalog entries for `whisper-base.en`, `whisper-small` and `silero-vad-v6.2`, and `murr model pull` with SHA-256 checks.
-- `bench/` measures engine binary size, loaded engine footprint excluding mapped weights, spawn-to-loaded time with a warm page cache, a cold page cache and the first-ever Metal shader compile, and latency for the fixture clips.
+- `bench/` measures the `murr-engine` binary size and each bundle's size, loaded engine footprint excluding mapped weights, spawn-to-loaded time with a warm page cache, a cold page cache and the first-ever Metal shader compile, and latency for the fixture clips.
 
 Exit criteria: fixture clips pass their WER thresholds on Metal and CPU; AudioQueue's 16 kHz conversion matches a reference resampler on WER; all numbers are recorded in `docs/benchmarks.md`.
 
@@ -1005,7 +1032,7 @@ Exit criteria: a pull request that regresses any budget fails CI.
 
 ### v0.6.0 "models"
 
-- `parakeet` and `moonshine` families compiled into the engine; catalog entries from [4.5](#45-models).
+- Catalog entries from [4.5](#45-models) for Parakeet and Moonshine, with golden fixtures. Both families are already in the bundle.
 - `model list`, `use`, `rm` and `verify`, resumable downloads, and model switching and downloading from the menu.
 - Vocabulary passed to the engine, language selection, translate, fuzzy replacements, filler removal.
 - The default model chosen by measured WER on the fixtures, latency and loaded footprint, on the reference machine and the smallest Apple silicon Mac available.
@@ -1024,9 +1051,11 @@ Exit criteria: tested against a local Ollama server and one hosted provider; a f
 - Linux loop, PulseAudio capture and playback.
 - X11 backends (hotkey, XTest, selections), wlroots backends (data-control, virtual-keyboard), the opt-in uinput fallback.
 - D-Bus client, SNI tray, notifications; the `x11` and `none` hotkey backends.
-- CPU engine builds for x86_64 (v2 and v3) and aarch64; the tarball, the flake and the systemd unit.
+- The engine on the Linux bundles, with the CPU variant picked at run time on x86_64 and aarch64.
+- Vulkan: `engine.backend = "auto"` picks it when a Vulkan GPU is present, with the supervisor's CPU fallback; `doctor` reports the device and the libraries it needs.
+- The tarball, the flake and the systemd unit.
 
-Exit criteria: X11 and sway/Hyprland pass the platform checklist; CI runs the Xvfb and headless sway tests; budgets cover Linux.
+Exit criteria: X11 and sway/Hyprland pass the platform checklist; CI runs the Xvfb and headless sway tests; budgets cover Linux; the Vulkan checklist passes on an Intel, an AMD and an NVIDIA GPU, with Vulkan and CPU latency recorded for each; a machine without a Vulkan driver transcribes on the CPU; the engine runs on an x86_64 CPU without AVX2.
 
 ### v0.9.0 "portals"
 
@@ -1045,7 +1074,6 @@ Exit criteria: GNOME and KDE on Wayland pass the checklist, including hold-to-ta
 ### After 1.0, not scheduled
 
 - Windows: WASAPI capture, SendInput, a Win32 tray.
-- Vulkan on Linux.
 - Live partial text with streaming families (Moonshine Streaming, Nemotron streaming) through `transcribe_stream_*`.
 - A layer-shell pill on KDE and wlroots.
 - seccomp or Landlock confinement for the engine.
@@ -1056,10 +1084,16 @@ Exit criteria: GNOME and KDE on Wayland pass the checklist, including hold-to-ta
 
 | Risk | Effect | Mitigation, and when it is resolved |
 | --- | --- | --- |
-| transcribe.cpp is young (0.6; the 0.2 release changed the API) | Upgrades break bindings or the build | Pin the tag; ABI test; `check-upstream`; upgrades only in dedicated pull requests. |
-| Our `build.zig` drifts from upstream CMake | Missing sources or wrong flags | `check-upstream` in CI on every pull request; weekly comparison with an upstream CMake build. |
-| Metal shader embedding in `build.zig` | Metal fails to initialize | Resolved in v0.1. The embedded kernels match CMake's byte for byte, and `zig build test` starts a Metal backend from them. |
-| First-ever Metal shader compile takes seconds | Slow first dictation after install | Measured in v0.1: 4.5 to 5 s on an M5 the first time an engine build runs, then about 15 ms, because macOS caches compiled shaders per binary. Every new engine build pays it once. If it matters, warm up once at first daemon start. |
+| transcribe.cpp is young (0.6; the 0.2 release changed the API) | Upgrades break bindings or the build | Pin the tag and hash; ABI test and contract check; upgrades only in dedicated pull requests. |
+| We ship binaries we did not build | A broken or compromised upstream release reaches users | Pinned by tag and Zig content hash; upgrades only in reviewed pull requests that run `test-engine` on each target; upstream builds the bundles in public CI from the tagged source. |
+| Upstream stops publishing a bundle for one of our targets, or changes its layout | No engine for that target at a new tag | The contract check fails the build on a header or layout change; stay on the last good tag and raise it upstream. |
+| Upstream's build flags differ from what murr would choose | A slower CPU path or a missing feature | v0.1's engine benchmarks record the bundle's CPU and Metal numbers; problems go upstream, since murr does not patch or rebuild ([7.3](#73-engine-libraries)). |
+| First-ever Metal shader compile takes seconds | Slow first dictation after install | Measured in v0.1 with the source build: 4.5 to 5 s on an M5 the first time an engine build runs, then about 15 ms, because macOS caches compiled shaders per binary. Re-measured in v0.1 with the bundle's `libggml-metal.dylib`, to learn whether the cost now recurs only on a transcribe.cpp upgrade. If it matters, warm up once at first daemon start. |
+| First-run Vulkan pipeline build may take seconds | Slow first dictation on a Linux GPU | Measured in v0.8 on the checklist GPUs, with the same warm-up option as Metal. |
+| Vulkan driver bugs, or integrated GPUs slower than the CPU for small models | Crashes, hangs or slower dictation on some Linux machines | A CPU spawn never registers Vulkan; the supervisor falls back after crashes or a failed load; the v0.8 checklist measures Vulkan against CPU on Intel, AMD and NVIDIA; `engine.backend = "cpu"` overrides. If a tested GPU is slower, revisit what `auto` picks. |
+| The Linux engine needs the system's C++ runtime (`libstdc++.so.6`, GCC 6 or later) | The engine doesn't start on a system without it | Desktop distributions install it; `doctor` checks it; the tarball's requirements say so. |
+| Bundled families port code under other licenses, such as NVIDIA NeMo's (Apache-2.0) in sortformer and Sleef's (BSL-1.0) in nemotron3_diar and cohere_v2, and upstream's `THIRD-PARTY-LICENSES.md` lists only ggml, Silero VAD and miniz | Incomplete attribution in what murr redistributes ([RULES.md](RULES.md) R8.5) | Audit all 25 families before v0.1.0; each upgrade re-checks new code ([7.3](#73-engine-libraries)). |
+| The Linux tarball grows to about 23 MB compressed on x86_64 | Larger download | Tracked per release ([9](#9-performance-budgets)); the Vulkan module is most of it. |
 | Worker spawn and load latency | Slower first dictation after an idle unload | Overlaps with speech; measured in v0.1 and v0.2; `engine.idle_secs` and `engine.preload` let users trade memory for latency. |
 | Carbon hotkeys without `NSApplication` | Headless macOS build without the default hotkey | Checked in v0.2; the fallback is the event tap or CLI binds. |
 | macOS 15 rejects Option-only Carbon chords (reported fixed in 15.2, still intermittent) | User chords fail to register | Validation requires Ctrl or Cmd for Carbon; other chords go to the event tap. |
@@ -1073,7 +1107,7 @@ Exit criteria: GNOME and KDE on Wayland pass the checklist, including hold-to-ta
 | Zig churn: 0.18 will change std and the build system again | Upgrade cost | Pin; one upgrade per pull request; budget the time. |
 | Zig 0.17 supports macOS 15 or later only | Sonoma users excluded | Accepted. |
 | Models hosted under huggingface.co/handy-computer | URLs or revisions could move | Pinned revisions and SHA-256; `model.paths` and direct `.gguf` paths. |
-| x86 CPUs without AVX2 (Handy #537) | SIGILL | `x86_64_v2` baseline engine. |
+| x86 CPUs without AVX2 (Handy #537) | SIGILL | The bundle's `x64` and `sse42` CPU variants, chosen by ggml at run time; checked in v0.8. |
 | Model licenses (Parakeet is CC-BY-4.0, which requires attribution) | Compliance | License in the catalog, printed on pull and in `model list`, listed in the credits. |
 
 ## 14. Name
@@ -1111,7 +1145,7 @@ Other projects this depends on or learned from:
 ## Sources
 
 - Handy: https://github.com/cjpais/Handy (v0.10.3; `src-tauri/src`, `catalog/catalog.json`, README brand notice)
-- transcribe.cpp: https://github.com/handy-computer/transcribe.cpp (v0.6.0; `include/transcribe.h`, `include/transcribe/vad.h`, `src/transcribe-arch.cpp`, `ggml/UPSTREAM`)
+- transcribe.cpp: https://github.com/handy-computer/transcribe.cpp (v0.6.0; `include/transcribe.h`, `include/transcribe/vad.h`, `src/transcribe-arch.cpp`, `ggml/UPSTREAM`; release assets `transcribe-native-0.6.0-*.tar.gz` and their `contract.json`; `.github/workflows/python-wheels.yml`, `scripts/ci/extract_native_bundle.py`)
 - Handy-hosted models: https://huggingface.co/handy-computer
 - fx budgets: https://github.com/vercel-labs/fx (`.github/workflows/bench.yml`, `binary-size.yml`, `scripts/binary-size-ceilings.json`)
 - Zig releases: https://ziglang.org/download/index.json; supported macOS range in `lib/std/Target.zig` of Zig 0.17.1
