@@ -131,4 +131,6 @@ test {
     _ = @import("config/paths.zig");
     _ = @import("config/schema.zig");
     _ = @import("daemon/loop.zig");
+    _ = @import("errors.zig");
+    _ = @import("proto/engine.zig");
 }

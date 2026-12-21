@@ -246,22 +246,24 @@ murr-engine --fd 3 --backend auto|metal|vulkan|cpu --threads N
 
 On Linux, `auto` uses Vulkan whenever a Vulkan GPU, integrated or discrete, is present. ggml-vulkan never uses CPU-type Vulkan devices such as llvmpipe. Without `libvulkan.so.1` or a GPU driver, the Vulkan module fails to load or finds no device, and the engine runs on the CPU and says so in `loaded`.
 
-Each frame is a little-endian `u32` length, a `u8` type, and a payload of at most 1 MiB. Payloads are fixed structs and length-prefixed strings encoded by `proto/engine.zig`; there is no JSON on this path. Both binaries ship together, so a protocol version mismatch means a broken install: the daemon logs it and refuses to use the worker.
+Each frame is a 5-byte header, the payload's length as a little-endian `u32` and the type as a `u8`, then a payload of at most 1 MiB. The payload holds the message's fields in the table's order with no padding: integers and `f32` little-endian, enums as a `u8`, capability bits in one byte, and each slice (a string, a list of strings, the samples) as a `u32` count followed by its elements. `proto/engine.zig` encodes and decodes every message for both executables; there is no JSON on this path. Messages to the engine have types 0x01 to 0x07 and messages from it 0x81 to 0x86, in the table's order, so a frame sent the wrong way is an unknown type. The decoder rejects truncated and oversized frames, unknown types, counts and lengths past the payload, values an enum doesn't define, and trailing bytes, so it accepts only frames the encoder writes. Both binaries ship together, so a protocol version mismatch means a broken install: the daemon logs it and refuses to use the worker. `hello` keeps its type and its leading `proto` in every version, so a mismatch is always reported as one.
+
+In the table, `job_id` and the `_ms` fields are `u32`, fields with listed values are enums, other fields without a type are strings, and job IDs start at 1.
 
 | Direction | Message | Fields |
 | --- | --- | --- |
 | daemon → engine | `hello` | `proto: u16` |
-| | `load` | `model_path`, `vad_model_path`, `backend`, `n_threads` |
-| | `begin` | `job_id: u32`, `language` (`auto` or ISO 639-1), `task` (`transcribe`/`translate`), `vocabulary: []str`, `prompt`, `vad {threshold, pad_ms}` |
+| | `load` | `model_path`, `vad_model_path`, `backend` (`auto`/`metal`/`vulkan`/`cpu`), `n_threads: u16` (0 lets transcribe.cpp choose) |
+| | `begin` | `job_id: u32`, `language` (`auto` or ISO 639-1), `task` (`transcribe`/`translate`), `vocabulary: []str`, `prompt`, `vad {threshold: f32, pad_ms}` |
 | | `audio` | `job_id`, `samples: []f32` |
 | | `end`, `cancel` | `job_id` |
 | | `shutdown` | none |
 | engine → daemon | `hello` | `proto`, `transcribe_version`, `transcribe_commit` |
-| | `loaded` | `arch`, `variant`, `backend`, `device` (for example "Apple M1" or the Vulkan GPU's name), capability bits (translate, vocabulary, languages), `load_ms` |
-| | `vad` | `job_id`, `speech_start` or `speech_end`, `at_ms` |
+| | `loaded` | `arch`, `variant`, `backend` (as transcribe.cpp names it), `device` (for example "Apple M1" or the Vulkan GPU's name), capability bits (`translate`, `vocabulary`), `languages: []str` (the codes the model accepts), `load_ms` |
+| | `vad` | `job_id`, `event` (`speech_start`/`speech_end`), `at_ms` (from the start of the job's audio) |
 | | `result` | `job_id`, `text`, `detected_language`, `audio_ms`, `speech_ms`, timings (`vad_ms`, `stt_ms`, `total_ms`) |
 | | `no_speech` | `job_id` |
-| | `error` | `job_id` (0 if none), `code`, `message` |
+| | `error` | `job_id` (0 if none), `code` (from `src/errors.zig`), `message` |
 
 The engine maps messages to the transcribe.cpp C API like this:
 
