@@ -143,6 +143,7 @@ Paths in this table are relative to `src/`.
 | Socket protocol | Types in `proto/ipc.zig`; `daemon/ipc_server.zig` serves it and `cli/client.zig` connects to it. |
 | transcribe.cpp calls | `engine/` only. Externs in `engine/c.zig`; `engine/abi_test.zig` pins struct layouts. |
 | Config keys and defaults | `config/schema.zig`. Parsing and layering in `config/load.zig`, upgrades in `config/migrate.zig` (R5.4, R5.5). |
+| Config, state and model directories | `config/paths.zig`, the only reader of `HOME` and the XDG variables (R5.4). |
 | Model catalog and downloads | `models/`. |
 | Text rules after transcription | `daemon/textproc.zig`. |
 | Post-processing steps | `daemon/postprocess.zig`. The LLM client runs as `murr _llm` from `llm/client.zig`. |
