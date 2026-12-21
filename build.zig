@@ -56,8 +56,10 @@ pub fn build(b: *std.Build) void {
     for ([_][]const u8{ "transcribe.h", "transcribe/vad.h", "transcribe.abihash" }) |header| {
         engine.root_module.addAnonymousImport(header, .{ .root_source_file = transcribe_cpp.path(b.pathJoin(&.{ "include", header })) });
     }
+    // For src/platform/macos/loop.zig.
+    if (target.result.os.tag == .macos) daemon.root_module.linkFramework("CoreFoundation", .{});
     if (macos_sdk.find(b, target, macos_sdk_path)) |sdk| {
-        for (engine_libraries ++ .{engine}) |compile| macos_sdk.use(b, compile, sdk);
+        for (engine_libraries ++ .{ engine, daemon }) |compile| macos_sdk.use(b, compile, sdk);
     }
     b.installArtifact(daemon);
     b.installArtifact(engine);

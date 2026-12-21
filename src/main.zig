@@ -129,4 +129,5 @@ test {
     _ = @import("audio/ring.zig");
     _ = @import("config/paths.zig");
     _ = @import("config/schema.zig");
+    _ = @import("daemon/loop.zig");
 }
