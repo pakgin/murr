@@ -689,7 +689,7 @@ The log is `$XDG_STATE_HOME/murr/daemon.log`, rotated at 1 MiB with two files ke
 - Post-processing and output commands run from an argv array without a shell. Their environment is the daemon's, minus the variables named by `api_key_env`.
 - API keys are read only from an environment variable or a command, and are redacted from logs, `config show` and history.
 - History, overrides, the portal token and logs are mode 0600.
-- murr creates its directories, and any missing parent, with mode 0700. A directory that already exists keeps its mode: it may be the user's own, and the files murr writes in it are 0600.
+- murr creates its config, state and model directories, and any missing parent, with mode 0700. One that already exists keeps its mode: it may be the user's own, and the files murr writes in it are 0600. This doesn't apply to the socket directory, which must be 0700 (R4.4).
 - The engine worker needs no OS permissions and makes no network connections. On Linux it can later be confined with seccomp or Landlock (after 1.0).
 - The engine's shared libraries are upstream's release binaries, which murr does not build. They are pinned by tag and by Zig content hash in `build.zig.zon`, so a changed download fails the build, and they change only in a reviewed upgrade pull request ([7.3](#73-engine-libraries)). The engine loads backend modules only from its own library directory.
 - Clipboard writes carry the transient marker so clipboard managers skip them, and the clipboard snapshot exists in memory only during the paste.
