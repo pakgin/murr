@@ -141,20 +141,27 @@ All daemon state lives on one thread, the core, which handles events one at a ti
 
 ```zig
 pub const Loop = struct {
+    /// Installs the signal handlers, so one Loop exists at a time.
+    pub fn init(self: *Loop, handlers: Handlers) !void;
+    pub fn deinit(self: *Loop) void;
     pub fn addFd(self: *Loop, fd: posix.fd_t, events: Events, ctx: *anyopaque, cb: FdCallback) !FdHandle;
     pub fn removeFd(self: *Loop, h: FdHandle) void;
     /// One-shot only. There are no repeating timers in the daemon.
     pub fn addTimer(self: *Loop, after_ms: u32, ctx: *anyopaque, cb: TimerCallback) !TimerHandle;
     pub fn cancelTimer(self: *Loop, h: TimerHandle) void;
-    /// Thread-safe and async-signal-safe.
+    /// Thread-safe and async-signal-safe. `handlers.on_wake` runs on the core.
     pub fn wake(self: *Loop) void;
+    /// Until a callback calls `stop`.
     pub fn run(self: *Loop) !void;
+    pub fn stop(self: *Loop) void;
 };
 ```
 
-- macOS: `CFRunLoop` on the main thread, file descriptors through `CFFileDescriptor`, timers through one-shot `CFRunLoopTimer`, and wake through a `CFRunLoopSource` plus `CFRunLoopWakeUp`. It must be the main thread's run loop because AppKit, Carbon hotkeys and event taps deliver there.
+`Handlers` holds `on_wake` and `on_signal`, which run on the core. Each fd and timer takes a slot in a fixed table, and a handle names a slot and its generation, so removing or cancelling through a stale handle, such as that of a timer that already fired, does nothing.
+
+- macOS: `CFRunLoop` on the main thread, file descriptors through `CFFileDescriptor`, and timers through one-shot `CFRunLoopTimer`, all in the common modes so they keep firing while a menu is open. `wake` writes to the signal self-pipe below, which the loop reads through a `CFFileDescriptor` like any other fd. `CFRunLoopSourceSignal` and `CFRunLoopWakeUp` would be the direct route, but both lock a pthread mutex, which a signal handler can't do and the audio callback must not ([RULES.md](RULES.md) R2.3). It must be the main thread's run loop because AppKit, Carbon hotkeys and event taps deliver there.
 - Linux: `poll(2)` over all file descriptors, one `timerfd` reprogrammed to the earliest deadline, and an `eventfd` for wake.
-- Signals go through a self-pipe on both platforms: SIGHUP reloads config, SIGTERM and SIGINT shut down in order (cancel the recording, stop the worker, remove the socket), SIGCHLD reaps helpers, and SIGPIPE is ignored.
+- Signals go through a self-pipe on both platforms. The handler only sets the signal's bit and writes a byte. SIGHUP reloads config, SIGTERM and SIGINT shut down in order (cancel the recording, stop the worker, remove the socket), SIGCHLD reaps helpers, and SIGPIPE is ignored. v0.1 catches SIGINT and SIGTERM for `once` and `transcribe`; the daemon adds the rest in v0.2.
 - The only periodic work is the pill redraw (30 Hz) and the status level stream (10 Hz). Both run only while recording.
 
 Zig 0.16 made all I/O take an explicit `std.Io`. The daemon creates one `std.Io.Threaded` at startup and passes it to modules for file and socket operations. Readiness is handled by our loop because it has to integrate with `CFRunLoop`.
@@ -991,6 +998,7 @@ After v0.5, the two branches are independent and can proceed in parallel.
 - CI builds and tests on macOS arm64, Linux x86_64 and Linux aarch64 runners.
 - `THIRD-PARTY-LICENSES.md` covers the code every bundled family ports, since the engine now ships all 25.
 - `murr-engine` with the engine protocol, `c.zig`, the ABI test, and `--backend` through the backend mask.
+- The run loop that `murr once`, `murr transcribe` and later the daemon share: `daemon/loop.zig` and its macOS backend, with SIGINT and SIGTERM through the self-pipe ([4.1](#41-event-loop-and-threads)).
 - `murr once` and `murr transcribe` with AudioQueue capture.
 - Catalog entries for `whisper-base.en`, `whisper-small` and `silero-vad-v6.2`, and `murr model pull` with SHA-256 checks.
 - `bench/` measures the `murr-engine` binary size and each bundle's size, loaded engine footprint excluding mapped weights, spawn-to-loaded time with a warm page cache, a cold page cache and the first-ever Metal shader compile, and latency for the fixture clips.
@@ -999,7 +1007,8 @@ Exit criteria: fixture clips pass their WER thresholds on Metal and CPU; AudioQu
 
 ### v0.2.0 "daemon" (macOS, headless)
 
-- Loop, session, trigger and supervisor, including idle unload, watchdog, backoff and the CPU fallback.
+- Session, trigger and supervisor, including idle unload, watchdog, backoff and the CPU fallback.
+- SIGHUP, SIGCHLD and ignored SIGPIPE on the v0.1 loop.
 - IPC server and CLI client.
 - Config with overrides, reload and validation.
 - Paste with read detection and restore, plus the `type`, `clipboard`, `none` and `command` methods.

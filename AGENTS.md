@@ -27,8 +27,8 @@ The repository holds the design and a build skeleton: `zig build` produces stub 
 
 | Milestone | Scope | Status |
 | --- | --- | --- |
-| v0.1 hear | `build.zig` for transcribe.cpp and ggml, `murr-engine`, `murr once`, `murr transcribe`, `model pull`, engine benchmarks | in progress: transcribe.cpp builds with CPU and Metal, and `check-upstream` and `check-boundaries` run in CI |
-| v0.2 daemon | Loop, session, trigger, supervisor, IPC and CLI, config, paste, history, cues, `status --follow`, `doctor` | not started |
+| v0.1 hear | `build.zig` for transcribe.cpp and ggml, `murr-engine`, the run loop, `murr once`, `murr transcribe`, `model pull`, engine benchmarks | in progress: transcribe.cpp builds with CPU and Metal, and `check-upstream` and `check-boundaries` run in CI |
+| v0.2 daemon | Session, trigger, supervisor, IPC and CLI, config, paste, history, cues, `status --follow`, `doctor` | not started |
 | v0.3 app | Menu bar item, pill, signed and notarized `.app`, Homebrew cask | not started |
 | v0.4 hotkeys | Carbon and event-tap backends | not started |
 | v0.5 budgets | CI budgets enforced | not started |
