@@ -193,7 +193,7 @@ Bump the version in `proto/engine.zig`, change both sides in the same commit, an
 
 Each upgrade is its own pull request (R6.7).
 
-- transcribe.cpp: `zig fetch --save` the new tag, run `zig build check-upstream` and fix the source lists in `build/` (a file murr never compiles goes in that build file's `upstream_skipped`, with the reason), run `zig build test` (which includes the ABI test) and `zig build test-engine`, and compare `zig build bench` before and after.
+- transcribe.cpp: `zig fetch --save` the new tag, run `zig build check-upstream` and fix the source lists in `build/` (a file murr never compiles goes in that build file's `upstream_skipped`, with the reason), run `zig build test` (if its ABI test fails, compare `src/engine/c.zig` with the headers, then update `transcribe_abi_hash` there) and `zig build test-engine`, and compare `zig build bench` before and after.
 - Zig: change `build.zig.zon`, `mise.toml`, and CI together, then fix deprecations. Read the release notes first: the standard library and the build system change between minor versions.
 
 ### Adding a model or a family

@@ -52,6 +52,10 @@ pub fn build(b: *std.Build) void {
         ggml.library(b, transcribe_cpp.path("ggml"), target, optimize, metal),
     };
     for (engine_libraries) |library| engine.root_module.linkLibrary(library);
+    // For src/engine/abi_test.zig.
+    for ([_][]const u8{ "transcribe.h", "transcribe/vad.h", "transcribe.abihash" }) |header| {
+        engine.root_module.addAnonymousImport(header, .{ .root_source_file = transcribe_cpp.path(b.pathJoin(&.{ "include", header })) });
+    }
     if (macos_sdk.find(b, target, macos_sdk_path)) |sdk| {
         for (engine_libraries ++ .{engine}) |compile| macos_sdk.use(b, compile, sdk);
     }
