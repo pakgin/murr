@@ -540,6 +540,8 @@ When the daemon is not running, commands that need it start it. On macOS they ru
 
 The file is `$XDG_CONFIG_HOME/murr/config.toml` (default `~/.config/murr/config.toml` on both platforms). sam701/zig-toml parses it into the `Config` struct in `src/config/schema.zig`, which holds every key and default in one place. A missing file means all defaults.
 
+`src/config/paths.zig` finds the config, state and model directories from the environment its caller passes in, so no other module reads it. As the XDG Base Directory spec says, an empty or relative `XDG_CONFIG_HOME`, `XDG_DATA_HOME` or `XDG_STATE_HOME` counts as unset, and the default then needs `HOME` to be an absolute path.
+
 Settings are layered from lowest to highest priority:
 
 1. Built-in defaults from `schema.zig`.
@@ -687,6 +689,7 @@ The log is `$XDG_STATE_HOME/murr/daemon.log`, rotated at 1 MiB with two files ke
 - Post-processing and output commands run from an argv array without a shell. Their environment is the daemon's, minus the variables named by `api_key_env`.
 - API keys are read only from an environment variable or a command, and are redacted from logs, `config show` and history.
 - History, overrides, the portal token and logs are mode 0600.
+- murr creates its config, state and model directories, and any missing parent, with mode 0700. One that already exists keeps its mode: it may be the user's own, and the files murr writes in it are 0600. This doesn't apply to the socket directory, which must be 0700 (R4.4).
 - The engine worker needs no OS permissions and makes no network connections. On Linux it can later be confined with seccomp or Landlock (after 1.0).
 - The engine's shared libraries are upstream's release binaries, which murr does not build. They are pinned by tag and by Zig content hash in `build.zig.zon`, so a changed download fails the build, and they change only in a reviewed upgrade pull request ([7.3](#73-engine-libraries)). The engine loads backend modules only from its own library directory.
 - Clipboard writes carry the transient marker so clipboard managers skip them, and the clipboard snapshot exists in memory only during the paste.
@@ -730,6 +733,7 @@ murr/
       engine.zig               frame encoding shared by daemon and engine
       ipc.zig                  JSON request, reply and event types
     config/
+      paths.zig                config, state and model directories from HOME and the XDG variables
       schema.zig               Config struct with defaults
       load.zig                 TOML parsing, layering, validation, value sources
       migrate.zig              config_version upgrades
