@@ -859,8 +859,6 @@ murr does not compile transcribe.cpp or ggml. Each transcribe.cpp release publis
 - Build flags. Upstream's flags apply as released: Release builds, `GGML_NATIVE` off on Apple silicon so that tinyBLAS stays compiled in, and ggml's all-variants CPU build on Linux. murr can't change them. A problem goes upstream, and murr stays on the last good tag until a release fixes it.
 - Upgrades. Each upgrade is its own pull request ([RULES.md](RULES.md) R6.7). It changes the version in the bundle URLs and their hashes, updates `c.zig` and its contract values against the new `include/transcribe.h`, runs `zig build test` (which includes the ABI test) and `zig build test-engine` on each target, re-checks `THIRD-PARTY-LICENSES.md` against any family or ported code the release adds, and reports each bundle's size and `zig build bench` before and after.
 
-[RULES.md](RULES.md) R6.1 (only glibc linked at load time on Linux) and R6.7 (source lists that match upstream) still describe the source build. They change in their own pull request with the owner's approval (R0.1, R0.2), before the engine moves to the bundles.
-
 ### 7.4 Platform libraries
 
 - macOS daemon: CoreFoundation, AudioToolbox, CoreAudio, Carbon (HIToolbox), ApplicationServices. The UI layer adds AppKit, CoreGraphics, ServiceManagement and UserNotifications. `-Dui=false` drops the UI layer and AppKit.
