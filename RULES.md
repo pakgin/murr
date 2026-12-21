@@ -61,13 +61,13 @@ Every change to murr keeps these rules. They win over `AGENTS.md` and `ROADMAP.m
 
 ## 6. Size and scope
 
-- **R6.1** Dependencies are the Zig standard library, transcribe.cpp with the ggml and miniz it vendors, and sam701/zig-toml. On macOS, system frameworks are allowed. On Linux, only glibc is linked at load time, and other system libraries are loaded with `dlopen`. Any other dependency, including build tools and test helpers, needs approval first.
+- **R6.1** Dependencies are the Zig standard library, transcribe.cpp's prebuilt `transcribe-native` release bundles with the ggml and miniz they contain, the source archive of the same tag for its headers, and sam701/zig-toml. murr compiles none of transcribe.cpp or ggml. On macOS, system frameworks are allowed. On Linux, `murr` links only glibc at load time and loads other system libraries with `dlopen`. `murr-engine` also links the bundle's libraries and the C++ runtime they need (`libstdc++.so.6`, `libgcc_s.so.1`), and only the bundle's Vulkan module loads `libvulkan.so.1`. Any other dependency, including build tools and test helpers, needs approval first.
 - **R6.2** A change that grows a binary must buy a clear feature or fix, and stays inside the size ceilings.
 - **R6.3** Do the smallest change that solves the problem. No setting, layer, interface, or helper for a need that does not exist yet. Record a future need in `ROADMAP.md` instead.
 - **R6.4** Build from first principles. Start from what must be true for the user on every path, design the simplest thing that makes it true, and keep existing code only where it fits that design. Do not patch one case with an extra check while the same fault remains on another path.
 - **R6.5** Code explains itself through names and types. A comment says only what the code cannot show: why a rule holds, who owns returned memory, why a `catch {}` is safe, or which test pins the behavior.
 - **R6.6** When one caller needs different behavior from a shared helper, add a focused helper. Widen the shared helper only when the new behavior is right for every caller, then delete the old variants.
-- **R6.7** Zig and transcribe.cpp are pinned. Upgrading either is its own pull request, and the engine build's source lists must match upstream. (`zig build check-upstream`, v0.1)
+- **R6.7** Zig and transcribe.cpp are pinned: Zig by version, transcribe.cpp by release tag and the content hash of each bundle and of the source archive. Upgrading either is its own pull request. The build fails unless each bundle's `contract.json` matches the version and ABI digest that `src/engine/c.zig` was written against. (`zig build`, v0.1)
 
 ## 7. Tests
 
