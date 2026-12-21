@@ -124,3 +124,8 @@ test "cli output lands after what a redirected file already holds" {
     var buffer: [expected.len + 1]u8 = undefined;
     try std.testing.expectEqualStrings(expected, buffer[0..try file.readPositionalAll(io, &buffer, 0)]);
 }
+
+test {
+    _ = @import("errors.zig");
+    _ = @import("proto/engine.zig");
+}
